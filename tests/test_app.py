@@ -58,8 +58,8 @@ def test_admin_sessions(client):
     assert client.post(f'/api/v1/admin/sessions/{sid}/close',json={},headers=headers).json()['closed_at']
 
 def test_enrollment_and_session_attendance(client, monkeypatch):
-    monkeypatch.setattr('backend.main.enroll',lambda images:b'mock-model')
-    monkeypatch.setattr('backend.main.verify',lambda image,model: model==b'mock-model')
+    monkeypatch.setattr('backend.main.enroll',lambda images:b'SFACE1:mock-model')
+    monkeypatch.setattr('backend.main.verify',lambda image,model: model==b'SFACE1:mock-model')
     assert client.post('/register',data={**DATA,'consent':'yes','csrf_token':csrf(client)},follow_redirects=False).status_code==303
     token=csrf(client)
     files=[('images',('face.jpg',b'image'+bytes([i]),'image/jpeg')) for i in range(3)]
@@ -83,3 +83,20 @@ def test_admin_browser(client):
     assert client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']},follow_redirects=False).headers['location']=='/admin'
     assert client.get('/admin').status_code==200
     assert client.post('/admin/sessions',data={'title':'Class','csrf_token':csrf(client)},follow_redirects=False).status_code==303
+
+
+def test_legacy_enrollment_can_be_replaced(client, monkeypatch):
+    assert client.post('/register',data={**DATA,'consent':'yes','csrf_token':csrf(client)},follow_redirects=False).status_code==303
+    # Use the API's own enrollment endpoint to store a simulated old model.
+    monkeypatch.setattr('backend.main.enroll',lambda images:b'legacy-model')
+    token=csrf(client)
+    def upload():
+        files=[('images',('face.jpg',b'image'+bytes([i]),'image/jpeg')) for i in range(3)]
+        return client.post('/save_image',files=files,headers={'X-CSRF-Token':token})
+    assert upload().status_code==200
+    assert client.get('/attendance',follow_redirects=False).headers['location']=='/capture'
+    assert client.get('/api/v1/me',headers=bearer(auth(client))).json()['enrolled'] is False
+    monkeypatch.setattr('backend.main.enroll',lambda images:b'SFACE1:new-model')
+    assert upload().status_code==200
+    assert upload().status_code==409
+    assert client.get('/attendance').status_code==200

@@ -1,0 +1,39 @@
+import numpy as np
+import pytest
+from cryptography.fernet import Fernet
+import vision
+
+@pytest.fixture
+def key(monkeypatch):
+    monkeypatch.setenv('BIOMETRIC_KEY', Fernet.generate_key().decode())
+    monkeypatch.setenv('SFACE_THRESHOLD','0.5')
+
+
+def test_encrypted_enrollment_and_match(key, monkeypatch):
+    a = np.eye(128, dtype=np.float32)[0]
+    b = np.eye(128, dtype=np.float32)[1]
+    monkeypatch.setattr(vision, 'embedding', lambda image: b if image == b'other' else a)
+    model = vision.enroll([b'a', b'b', b'c'])
+    assert vision.is_current(model)
+    assert a.tobytes() not in model
+    assert vision.verify(b'a', model)
+    assert not vision.verify(b'other', model)
+    with pytest.raises(vision.VisionError):
+        vision.verify(b'a', model[:-1] + b'!')
+    monkeypatch.setenv('BIOMETRIC_KEY', Fernet.generate_key().decode())
+    with pytest.raises(vision.VisionError):
+        vision.verify(b'a', model)
+
+
+def test_enrollment_rejects_duplicates_and_inconsistent_samples(key, monkeypatch):
+    monkeypatch.setattr(vision, 'embedding', lambda image: np.eye(128,dtype=np.float32)[image[0]])
+    with pytest.raises(vision.VisionError):
+        vision.enroll([b'a', b'a', b'b'])
+    with pytest.raises(vision.VisionError):
+        vision.enroll([b'a', b'b', b'c'])
+
+
+def test_invalid_inputs_and_legacy(key):
+    with pytest.raises(vision.VisionError): vision.embedding(b'not an image')
+    with pytest.raises(vision.VisionError): vision.normalize(np.zeros(128))
+    with pytest.raises(vision.VisionError): vision.verify(b'a', b'legacy')

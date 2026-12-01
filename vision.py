@@ -1,29 +1,91 @@
-"""Per-account LBPH verification; no global identification or raw image storage."""
+"""Consent-based, account-scoped SFace verification. Never stores input images."""
 import os
-import tempfile
 from pathlib import Path
-
+from threading import Lock
+from functools import lru_cache
 import cv2
 import numpy as np
+from cryptography.fernet import Fernet, InvalidToken
 
+PREFIX = b'SFACE1:'
+ROOT = Path(__file__).resolve().parent
+_LOCK = Lock()
 
 class VisionError(ValueError):
     pass
 
 
-def face(data):
+def is_current(model):
+    return bool(model and model.startswith(PREFIX))
+
+
+def _cipher():
+    try:
+        return Fernet(os.environ.get('BIOMETRIC_KEY', '').encode('ascii'))
+    except (ValueError, UnicodeError) as exc:
+        raise VisionError('Biometric encryption is not configured. Contact the administrator.') from exc
+
+
+def _threshold():
+    try:
+        value = float(os.environ.get('SFACE_THRESHOLD', '0.5'))
+        if not 0 < value <= 1:
+            raise ValueError()
+        return value
+    except ValueError as exc:
+        raise VisionError('Invalid verification configuration.') from exc
+
+
+@lru_cache(maxsize=1)
+def _models():
+    root = Path(os.environ.get('FACE_MODEL_DIR', str(ROOT / 'models')))
+    detector = root / 'face_detection_yunet_2023mar.onnx'
+    recognizer = root / 'face_recognition_sface_2021dec.onnx'
+    if not detector.is_file() or not recognizer.is_file():
+        raise VisionError('Face models are missing. Contact the administrator.')
+    try:
+        return (cv2.FaceDetectorYN.create(str(detector), '', (320, 320), 0.9, 0.3, 5000),
+                cv2.FaceRecognizerSF.create(str(recognizer), ''))
+    except cv2.error as exc:
+        raise VisionError('Face models could not be loaded.') from exc
+
+
+def normalize(vector):
+    v = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if v.size != 128 or not np.isfinite(v).all():
+        raise VisionError('Invalid face embedding.')
+    norm = np.linalg.norm(v)
+    if not np.isfinite(norm) or norm < 1e-8:
+        raise VisionError('Invalid face embedding.')
+    return v / norm
+
+
+def embedding(data):
     if not data or len(data) > 512_000:
         raise VisionError('Invalid image size.')
     try:
-        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
-        if image is None or max(image.shape) > 1920:
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None or max(image.shape[:2]) > 1920 or min(image.shape[:2]) < 80:
             raise VisionError('Invalid image dimensions.')
-        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-        found = cascade.detectMultiScale(image, 1.1, 5, minSize=(80, 80))
-        if len(found) != 1:
-            raise VisionError('Exactly one clear face is required.')
-        x, y, w, h = found[0]
-        return cv2.resize(image[y:y+h, x:x+w], (128, 128))
+        with _LOCK:
+            detector, recognizer = _models()
+            h, w = image.shape[:2]
+            detector.setInputSize((w, h))
+            _, faces = detector.detect(image)
+            if faces is None or len(faces) != 1:
+                raise VisionError('Exactly one clear face is required.')
+            row = faces[0]
+            x, y, bw, bh = row[:4]
+            if min(bw, bh) < 80 or x < 0 or y < 0 or x+bw > w or y+bh > h:
+                raise VisionError('Move closer and keep your entire face inside the frame.')
+            roi = image[int(y):int(y+bh), int(x):int(x+bw)]
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            if not 45 <= float(gray.mean()) <= 215:
+                raise VisionError('Improve lighting on your face.')
+            if cv2.Laplacian(gray, cv2.CV_64F).var() < 45:
+                raise VisionError('Image is blurry. Hold still and try again.')
+            aligned = recognizer.alignCrop(image, row)
+            return normalize(recognizer.feature(aligned))
     except cv2.error as exc:
         raise VisionError('Could not process image.') from exc
 
@@ -31,22 +93,23 @@ def face(data):
 def enroll(images):
     if len(images) != 3 or len(set(images)) != 3:
         raise VisionError('Capture three distinct images.')
-    faces = [face(image) for image in images]
-    recognizer = cv2.face.LBPHFaceRecognizer_create()
-    recognizer.train(faces, np.zeros(len(faces), dtype=np.int32))
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / 'model.yml'
-        recognizer.save(str(path))
-        return path.read_bytes()
+    cipher = _cipher()
+    vectors = np.stack([embedding(image) for image in images])
+    threshold = _threshold()
+    if np.min(vectors @ vectors.T) < threshold:
+        raise VisionError('Enrollment samples are inconsistent. Capture your own face again.')
+    centroid = normalize(vectors.mean(axis=0))
+    return PREFIX + cipher.encrypt(centroid.astype('<f4').tobytes())
 
 
 def verify(image, model):
-    roi = face(image)
-    recognizer = cv2.face.LBPHFaceRecognizer_create()
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / 'model.yml'
-        path.write_bytes(model)
-        recognizer.read(str(path))
-        label, distance = recognizer.predict(roi)
-    # Prototype threshold, not calibrated for real-world attendance.
-    return label == 0 and distance < float(os.environ.get('LBPH_THRESHOLD', '65'))
+    if not is_current(model):
+        raise VisionError('Legacy enrollment. Please enroll again.')
+    try:
+        payload = _cipher().decrypt(model[len(PREFIX):])
+        if len(payload) != 128 * 4:
+            raise VisionError('Invalid stored embedding.')
+        reference = normalize(np.frombuffer(payload, dtype='<f4'))
+    except InvalidToken as exc:
+        raise VisionError('Stored enrollment cannot be decrypted. Contact the administrator.') from exc
+    return float(embedding(image) @ reference) >= _threshold()

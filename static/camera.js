@@ -48,7 +48,7 @@ capture.addEventListener('click', async () => {
       method: 'POST', headers: {'X-CSRF-Token': main.dataset.csrf}, body: form
     });
     const result = await response.json();
-    if (!response.ok) throw Error(result.error || 'Request failed.');
+    if (!response.ok) throw Error(result.error || (typeof result.detail === 'string' ? result.detail : 'Request failed.'));
     if (enroll) { stop(); location.assign('/attendance'); return; }
     status.textContent = result.created ? 'Attendance recorded.' : 'Already marked for this session.';
     await records();
