@@ -50,7 +50,7 @@ capture.addEventListener('click', async () => {
     const result = await response.json();
     if (!response.ok) throw Error(result.error || 'Request failed.');
     if (enroll) { stop(); location.assign('/attendance'); return; }
-    status.textContent = result.created ? 'Attendance recorded.' : 'Already marked today.';
+    status.textContent = result.created ? 'Attendance recorded.' : 'Already marked for this session.';
     await records();
   } catch (error) { images.length = 0; status.textContent = error.message; }
   finally { capture.disabled = false; }

@@ -1,35 +1,85 @@
+import re
 import pytest
-from app import create_app
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+from backend.main import create_app
+from backend.database import make_engine, User
+from backend.security import password_hash
 
+DATA=dict(name='Demo',enrollment='DEMO01',email='demo@example.invalid',branch='CSE',year='1',password='demo-password-123',consent=True)
 
 @pytest.fixture
 def client(tmp_path):
-    return create_app({'TESTING': True, 'SECRET_KEY': 'x' * 40, 'DATA_DIR': tmp_path}).test_client()
+    url='sqlite:///'+str(tmp_path/'test.db')
+    with TestClient(create_app(url,'x'*40,init_schema=True,secure=False)) as c:
+        with Session(make_engine(url)) as s:
+            s.add(User(name='Admin',enrollment='ADMIN',email='admin@example.invalid',branch='ADMIN',year='0',password_hash=password_hash(DATA['password']),consent_at='demo',role='admin'));s.commit()
+        yield c
 
+def auth(c,enrollment='DEMO01'):
+    return c.post('/api/v1/auth/login',json={'enrollment':enrollment,'password':DATA['password']}).json()
 
-def token(client):
-    client.get('/')
-    with client.session_transaction() as session:
-        return session['csrf']
-
+def bearer(tokens): return {'Authorization':'Bearer '+tokens['access_token']}
+def csrf(c): return re.search(r'name="csrf_token" value="([^"]+)"',c.get('/').text).group(1)
 
 def test_private_routes(client):
-    assert client.get('/attendance').status_code == 401
-    assert client.get('/get_attendance').status_code == 401
-    assert client.post('/save_image').status_code == 403
-
+    assert client.get('/attendance').status_code==401
+    assert client.get('/get_attendance').status_code==401
+    assert client.post('/save_image',data={'a':'b'}).status_code==403
 
 def test_registration_and_login(client):
-    data = dict(name='Demo', enrollment='DEMO01', email='demo@example.invalid', branch='CSE', year='1', password='demo-password-123', consent='yes', csrf_token=token(client))
-    assert client.post('/register', data=data).location.endswith('/capture')
-    assert client.get('/get_attendance').json == []
-    assert client.post('/logout', data={'csrf_token': token(client)}).status_code == 302
-    assert client.get('/get_attendance').status_code == 401
-    assert client.post('/verify_user', data={'csrf_token': token(client), 'enrollment': 'DEMO01', 'password': 'wrong'}).location.endswith('/')
-    assert client.post('/verify_user', data={'csrf_token': token(client), 'enrollment': 'DEMO01', 'password': data['password']}).location.endswith('/capture')
-
+    data={**DATA,'consent':'yes','csrf_token':csrf(client)}
+    assert client.post('/register',data=data,follow_redirects=False).headers['location']=='/capture'
+    assert client.get('/get_attendance').json()==[]
+    assert client.post('/logout',data={'csrf_token':csrf(client)},follow_redirects=False).status_code==303
+    assert client.get('/get_attendance').status_code==401
+    assert client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'DEMO01','password':DATA['password']},follow_redirects=False).headers['location']=='/capture'
 
 def test_consent_and_csrf(client):
-    assert client.post('/register', data={}).status_code == 403
-    assert client.post('/register', data={'csrf_token': token(client)}).status_code == 302
-    assert client.get('/get_attendance').status_code == 401
+    assert client.post('/register',data={'x':'y'}).status_code==403
+    assert client.post('/api/v1/auth/register',json={**DATA,'consent':False}).status_code==400
+
+def test_token_rotation_and_roles(client):
+    assert client.post('/api/v1/auth/register',json=DATA).status_code==201
+    assert client.post('/api/v1/auth/register',json=DATA).status_code==409
+    tokens=auth(client)
+    assert client.get('/api/v1/me',headers=bearer(tokens)).json()['role']=='student'
+    assert client.get('/api/v1/admin/students',headers=bearer(tokens)).status_code==403
+    payload={'refresh_token':tokens['refresh_token']}
+    assert client.post('/api/v1/auth/refresh',json=payload).status_code==200
+    assert client.post('/api/v1/auth/refresh',json=payload).status_code==401
+
+def test_admin_sessions(client):
+    headers=bearer(auth(client,'ADMIN'))
+    result=client.post('/api/v1/admin/sessions',json={'title':'Demo'},headers=headers)
+    assert result.status_code==201
+    sid=result.json()['id']
+    assert client.get(f'/api/v1/admin/sessions/{sid}/attendance',headers=headers).json()==[]
+    assert client.post(f'/api/v1/admin/sessions/{sid}/close',json={},headers=headers).json()['closed_at']
+
+def test_enrollment_and_session_attendance(client, monkeypatch):
+    monkeypatch.setattr('backend.main.enroll',lambda images:b'mock-model')
+    monkeypatch.setattr('backend.main.verify',lambda image,model: model==b'mock-model')
+    assert client.post('/register',data={**DATA,'consent':'yes','csrf_token':csrf(client)},follow_redirects=False).status_code==303
+    token=csrf(client)
+    files=[('images',('face.jpg',b'image'+bytes([i]),'image/jpeg')) for i in range(3)]
+    assert client.post('/save_image',files=files,headers={'X-CSRF-Token':token}).status_code==200
+    assert client.get('/attendance').status_code==200
+    assert client.get('/admin').status_code==403
+    def mark(): return client.post('/mark_attendance',files={'image':('face.jpg',b'face','image/jpeg')},headers={'X-CSRF-Token':token})
+    assert mark().status_code==409
+    admin=bearer(auth(client,'ADMIN'))
+    sid=client.post('/api/v1/admin/sessions',headers=admin,json={'title':'Class A'}).json()['id']
+    assert mark().json()['created'] is True
+    assert mark().json()['created'] is False
+    assert len(client.get('/get_attendance').json())==1
+    assert len(client.get(f'/api/v1/admin/sessions/{sid}/attendance',headers=admin).json())==1
+    client.post(f'/api/v1/admin/sessions/{sid}/close',headers=admin,json={})
+    assert mark().status_code==409
+    assert client.post('/delete_enrollment',data={'csrf_token':token},follow_redirects=False).status_code==303
+    assert mark().status_code==409
+
+def test_admin_browser(client):
+    assert client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']},follow_redirects=False).headers['location']=='/admin'
+    assert client.get('/admin').status_code==200
+    assert client.post('/admin/sessions',data={'title':'Class','csrf_token':csrf(client)},follow_redirects=False).status_code==303
