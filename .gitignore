@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.pytest_cache/
+private_data/
+dataset/
+*.sqlite3
+*.db
+attendance.csv
+users.csv
+labels.pickle
+trainer.yml
+venv/
+.env.*
+!.env.example
