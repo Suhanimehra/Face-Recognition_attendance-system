@@ -1,16 +1,30 @@
+# Python
 __pycache__/
 *.py[cod]
-.venv/
-.env
 .pytest_cache/
-private_data/
-dataset/
-*.sqlite3
-*.db
-attendance.csv
-users.csv
-labels.pickle
-trainer.yml
+.venv/
 venv/
+
+# Environment variables
+.env
 .env.*
 !.env.example
+
+# Private and biometric data
+private_data/
+dataset/
+*.db
+*.sqlite
+*.sqlite3
+*.pickle
+trainer.yml
+attendance.csv
+users.csv
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
