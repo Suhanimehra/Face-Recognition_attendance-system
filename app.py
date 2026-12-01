@@ -1,285 +1,215 @@
-from flask import Flask, render_template, request, redirect, url_for, session, flash, Response, jsonify
-import cv2
+"""Consent-based attendance demo. Run locally or behind HTTPS."""
+import hmac
 import os
-import numpy as np
-from datetime import datetime
-import pandas as pd
-import pickle
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
 from functools import wraps
-import database
-from io import BytesIO
-import base64
+from contextlib import contextmanager
 
-app = Flask(__name__)
-app.secret_key = 'your_secret_key_here'
-app.config['UPLOAD_FOLDER'] = 'dataset'
-app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg'}
+from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
 
-# Initialize face detection and recognition
-face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-recognizer = cv2.face.LBPHFaceRecognizer_create()
 
-# Load existing model if available
-if os.path.exists("trainer.yml"):
-    recognizer.read("trainer.yml")
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY'),
+                      DATA_DIR=os.environ.get('DATA_DIR', 'private_data'),
+                      MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+                      SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE', '0') == '1')
+    if config:
+        app.config.update(config)
+    if not app.secret_key or len(app.secret_key) < 32:
+        raise RuntimeError('Set SECRET_KEY to at least 32 random characters.')
+    root = Path(app.config['DATA_DIR']).resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db_path = root / 'attendance.sqlite3'
 
-# Load or initialize labels
-label_map = {}
-if os.path.exists("labels.pickle"):
-    with open("labels.pickle", "rb") as f:
-        label_map = pickle.load(f)
+    @contextmanager
+    def db():
+        conn = sqlite3.connect(db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys = ON')
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
-# Admin credentials (for demo; use env vars or DB in production)
-ADMIN_USERNAME = 'admin'
-ADMIN_PASSWORD = 'admin123'
+    with db() as conn:
+        conn.executescript('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, enrollment TEXT NOT NULL UNIQUE,
+            email TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, year TEXT NOT NULL,
+            password_hash TEXT NOT NULL, consent_at TEXT NOT NULL, model BLOB
+        );
+        CREATE TABLE IF NOT EXISTS attendance (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            day TEXT NOT NULL, marked_at TEXT NOT NULL, PRIMARY KEY(user_id, day)
+        );
+        ''')
 
-def admin_required(f):
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        if not session.get('admin_logged_in'):
-            flash('Admin login required.')
-            return redirect(url_for('admin_login'))
-        return f(*args, **kwargs)
-    return decorated_function
+    def csrf_token():
+        return session.setdefault('csrf', secrets.token_hex(32))
 
-def student_required(f):
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        if not session.get('student_logged_in'):
-            flash('Student login required.')
-            return redirect(url_for('student_login'))
-        return f(*args, **kwargs)
-    return decorated_function
+    app.jinja_env.globals['csrf_token'] = csrf_token
 
-# Helper functions
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in app.config['ALLOWED_EXTENSIONS']
+    @app.before_request
+    def csrf_check():
+        if request.method == 'POST':
+            token = request.form.get('csrf_token') or request.headers.get('X-CSRF-Token', '')
+            if not session.get('csrf') or not hmac.compare_digest(session['csrf'], token):
+                abort(403)
 
-def mark_attendance(name, frame=None):
-    now = datetime.now()
-    dt = now.strftime('%Y-%m-%d %H:%M:%S')
-    # Get user from DB
-    user = database.get_user_by_name(name.replace("_", " "))
-    class_ = user['class'] if user else ''
-    user_id = user['id'] if user else None
-    img_blob = None
-    if frame is not None:
-        _, buffer = cv2.imencode('.jpg', frame)
-        img_blob = buffer.tobytes()
-    # Insert attendance in DB
-    if user_id:
-        database.insert_attendance(user_id, name, dt, class_, img_blob)
+    @app.after_request
+    def security_headers(response):
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['Cache-Control'] = 'no-store'
+        return response
 
-def train_model():
-    faces = []
-    labels = []
-    for root, dirs, files in os.walk(app.config['UPLOAD_FOLDER']):
-        for file in files:
-            if allowed_file(file):
-                path = os.path.join(root, file)
-                label = os.path.basename(root)
-                if label not in label_map:
-                    label_map[label] = len(label_map)
-                img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-                faces_detected = face_cascade.detectMultiScale(img, 1.1, 5)
-                for (x, y, w, h) in faces_detected:
-                    roi = img[y:y+h, x:x+w]
-                    faces.append(roi)
-                    labels.append(label_map[label])
-    recognizer.train(faces, np.array(labels))
-    recognizer.save("trainer.yml")
-    with open("labels.pickle", "wb") as f:
-        pickle.dump(label_map, f)
+    def login_required(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            if not session.get('user_id'):
+                abort(401)
+            return fn(*args, **kwargs)
+        return wrapped
 
-# Routes
-@app.route('/')
-def front():
-    return render_template('front.html')
+    def current_user():
+        with db() as conn:
+            row = conn.execute('SELECT * FROM users WHERE id=?', (session['user_id'],)).fetchone()
+        if row is None:
+            session.clear()
+            abort(401)
+        return row
 
-@app.route('/front')
-def front_redirect():
-    return redirect(url_for('front'))
+    @app.get('/')
+    def front():
+        return render_template('front.html')
 
-@app.route('/verify_user', methods=['POST'])
-def verify_user():
-    username = request.form['username'].replace(" ", "_")
-    if username in label_map:
-        session['verified_user'] = username
-        return redirect(url_for('attendance'))
-    else:
-        flash('User not found. Please register first.')
+    @app.post('/verify_user')
+    def verify_user():
+        enrollment = request.form.get('enrollment', '').strip().upper()
+        password = request.form.get('password', '')
+        with db() as conn:
+            user = conn.execute('SELECT * FROM users WHERE enrollment=?', (enrollment,)).fetchone()
+        if not user or len(password) > 128 or not check_password_hash(user['password_hash'], password):
+            flash('Invalid enrollment number or password.')
+            return redirect(url_for('front'))
+        session.clear()
+        session['user_id'] = user['id']
+        return redirect(url_for('attendance' if user['model'] else 'capture'))
+
+    @app.route('/register', methods=['GET', 'POST'])
+    def register():
+        if request.method == 'GET':
+            return render_template('register.html')
+        fields = {k: request.form.get(k, '').strip() for k in ('name', 'enrollment', 'email', 'branch', 'year')}
+        fields['enrollment'] = fields['enrollment'].upper()
+        fields['email'] = fields['email'].lower()
+        password = request.form.get('password', '')
+        if (not all(fields.values()) or any(len(v) > 200 for v in fields.values())
+                or '@' not in fields['email'] or fields['branch'] not in ('CSE','ECE','ME','CE')
+                or fields['year'] not in ('1','2','3','4') or not 12 <= len(password) <= 128
+                or request.form.get('consent') != 'yes'):
+            flash('Complete all fields, consent and a password of 12–128 characters.')
+            return redirect(url_for('register'))
+        try:
+            with db() as conn:
+                cur = conn.execute('INSERT INTO users(name,enrollment,email,branch,year,password_hash,consent_at) VALUES(?,?,?,?,?,?,?)',
+                                   (*fields.values(), generate_password_hash(password), datetime.now(timezone.utc).isoformat()))
+                user_id = cur.lastrowid
+        except sqlite3.IntegrityError:
+            flash('An account with those details already exists.')
+            return redirect(url_for('register'))
+        session.clear()
+        session['user_id'] = user_id
+        return redirect(url_for('capture'))
+
+    @app.get('/capture')
+    @login_required
+    def capture():
+        user = current_user()
+        if user['model']:
+            return redirect(url_for('attendance'))
+        return render_template('capture.html', username=user['name'])
+
+    @app.post('/save_image')
+    @login_required
+    def save_image():
+        user = current_user()
+        if user['model']:
+            return jsonify(error='Already enrolled'), 409
+        from vision import enroll, VisionError
+        try:
+            images = request.files.getlist('images')
+            model = enroll([f.read() for f in images])
+        except VisionError as exc:
+            return jsonify(error=str(exc)), 400
+        with db() as conn:
+            cur = conn.execute('UPDATE users SET model=? WHERE id=? AND model IS NULL', (model, user['id']))
+            if not cur.rowcount:
+                return jsonify(error='Already enrolled'), 409
+        return jsonify(ok=True)
+
+    @app.get('/attendance')
+    @login_required
+    def attendance():
+        user = current_user()
+        if not user['model']:
+            return redirect(url_for('capture'))
+        return render_template('attendance.html', username=user['name'])
+
+    @app.post('/mark_attendance')
+    @login_required
+    def mark_attendance():
+        user = current_user()
+        if not user['model']:
+            return jsonify(error='Enroll first'), 409
+        from vision import verify, VisionError
+        try:
+            image = request.files.get('image')
+            if image is None or not verify(image.read(), user['model']):
+                return jsonify(error='Verification failed'), 422
+        except VisionError as exc:
+            return jsonify(error=str(exc)), 400
+        now = datetime.now(timezone.utc)
+        with db() as conn:
+            cur = conn.execute('INSERT OR IGNORE INTO attendance SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND model=?)',
+                               (user['id'], now.date().isoformat(), now.isoformat(), user['id'], user['model']))
+            created = bool(cur.rowcount)
+        return jsonify(ok=True, created=created)
+
+    @app.get('/get_attendance')
+    @login_required
+    def get_attendance():
+        user = current_user()
+        with db() as conn:
+            records = conn.execute('SELECT marked_at FROM attendance WHERE user_id=? ORDER BY day DESC', (user['id'],)).fetchall()
+        return jsonify([{'Name': user['name'], 'Time': r['marked_at']} for r in records])
+
+    @app.post('/delete_enrollment')
+    @login_required
+    def delete_enrollment():
+        with db() as conn:
+            conn.execute('UPDATE users SET model=NULL WHERE id=?', (current_user()['id'],))
+        return redirect(url_for('capture'))
+
+    @app.post('/logout')
+    def logout():
+        session.clear()
         return redirect(url_for('front'))
 
-@app.route('/register', methods=['GET', 'POST'])
-def register():
-    if request.method == 'POST':
-        name = request.form['name']
-        enrollment = request.form['enrollment']
-        branch = request.form['branch']
-        year = request.form['year']
-        email = request.form['email']
-        class_ = request.form['class']
-        # Insert user in DB (registration_image will be set after capture)
-        database.insert_user(name, enrollment, branch, year, class_, email, None)
-        return redirect(url_for('capture', username=name))
-    name = request.args.get('name', '')
-    enrollment = request.args.get('enrollment', '')
-    return render_template('register.html', name=name, enrollment=enrollment)
+    @app.get('/health')
+    def health():
+        return jsonify(status='ok')
 
-@app.route('/capture/<username>')
-def capture(username):
-    return render_template('capture.html', username=username)
+    return app
 
-@app.route('/video_feed/<username>')
-def video_feed(username):
-    def generate():
-        cap = cv2.VideoCapture(0)
-        while True:
-            success, frame = cap.read()
-            if not success:
-                break
-            ret, buffer = cv2.imencode('.jpg', frame)
-            frame = buffer.tobytes()
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
-        cap.release()
-    return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
-
-@app.route('/save_image/<username>')
-def save_image(username):
-    cap = cv2.VideoCapture(0)
-    ret, frame = cap.read()
-    if ret:
-        # Convert frame to grayscale for training
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        # Save image as BLOB in database
-        _, buffer = cv2.imencode('.jpg', gray)
-        img_blob = buffer.tobytes()
-        # Get user info from database
-        user = database.get_user_by_name(username.replace("_", " "))
-        if user:
-            # Update registration_image for user
-            db = database.get_db()
-            db.execute('UPDATE users SET registration_image = ? WHERE id = ?', (img_blob, user['id']))
-            db.commit()
-            db.close()
-        else:
-            # If user not in DB, fallback to old logic (should not happen)
-            pass
-        train_model()
-    cap.release()
-    return redirect(url_for('attendance'))
-
-@app.route('/attendance')
-def attendance():
-    if 'verified_user' not in session:
-        flash('Please verify your identity first')
-        return redirect(url_for('front'))
-    return render_template('attendance.html', username=session['verified_user'])
-
-@app.route('/attendance_feed')
-def attendance_feed():
-    def generate():
-        cap = cv2.VideoCapture(0)
-        while True:
-            success, frame = cap.read()
-            if not success:
-                break
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(gray, 1.1, 5)
-            for (x, y, w, h) in faces:
-                roi = gray[y:y+h, x:x+w]
-                id_, conf = recognizer.predict(roi)
-                if conf < 80:
-                    name = next((k for k, v in label_map.items() if v == id_), "Unknown")
-                    mark_attendance(name, frame=roi)
-                    cv2.putText(frame, name, (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
-                else:
-                    cv2.putText(frame, "Unknown", (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,0,255), 2)
-                cv2.rectangle(frame, (x, y), (x+w, y+h), (255,0,0), 2)
-            ret, buffer = cv2.imencode('.jpg', frame)
-            frame = buffer.tobytes()
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
-        cap.release()
-    return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
-
-@app.route('/get_attendance')
-def get_attendance():
-    # Return attendance records from DB
-    db = database.get_db()
-    records = db.execute('SELECT a.id, u.name as Name, a.time as Time, a.class as Class FROM attendance a JOIN users u ON a.user_id = u.id').fetchall()
-    db.close()
-    return jsonify([dict(r) for r in records])
-
-@app.route('/back_to_register')
-def back_to_register():
-    return redirect(url_for('register'))
-
-@app.route('/admin_login', methods=['GET', 'POST'])
-def admin_login():
-    if request.method == 'POST':
-        username = request.form['username']
-        password = request.form['password']
-        if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
-            session['admin_logged_in'] = True
-            flash('Logged in as admin.')
-            return redirect(url_for('admin_dashboard'))
-        else:
-            flash('Invalid admin credentials.')
-            return redirect(url_for('admin_login'))
-    return render_template('admin_login.html')
-
-@app.route('/admin_dashboard')
-@admin_required
-def admin_dashboard():
-    return render_template('admin_dashboard.html')
-
-@app.route('/admin_logout')
-def admin_logout():
-    session.pop('admin_logged_in', None)
-    flash('Logged out successfully.')
-    return redirect(url_for('admin_login'))
-
-@app.route('/student_login', methods=['GET', 'POST'])
-def student_login():
-    if request.method == 'POST':
-        enrollment = request.form['enrollment']
-        email = request.form['email']
-        user = database.get_user_by_enrollment(enrollment)
-        if user and user['email'] == email:
-            session['student_logged_in'] = True
-            session['student_enrollment'] = enrollment
-            session['student_name'] = user['name']
-            flash('Logged in as student.')
-            return redirect(url_for('student_dashboard'))
-        flash('Invalid student credentials.')
-        return redirect(url_for('student_login'))
-    return render_template('student_login.html')
-
-@app.route('/student_portal')
-def student_portal():
-    return render_template('student_portal.html')
-
-@app.route('/student_dashboard')
-@student_required
-def student_dashboard():
-    user = database.get_user_by_enrollment(session.get('student_enrollment'))
-    attendance_records = []
-    if user:
-        attendance_records = database.get_attendance_by_user_id(user['id'])
-    return render_template('student_dashboard.html', name=user['name'] if user else '', records=attendance_records)
-
-@app.route('/student_logout')
-def student_logout():
-    session.pop('student_logged_in', None)
-    session.pop('student_enrollment', None)
-    session.pop('student_name', None)
-    flash('Logged out successfully.')
-    return redirect(url_for('student_login'))
 
 if __name__ == '__main__':
-    database.init_db()
-    if not os.path.exists(app.config['UPLOAD_FOLDER']):
-        os.makedirs(app.config['UPLOAD_FOLDER'])
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    create_app().run(host='127.0.0.1', port=int(os.environ.get('PORT', '5000')), debug=False)

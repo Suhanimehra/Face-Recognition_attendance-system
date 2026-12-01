@@ -1,57 +1,34 @@
-# Face Recognition Based Attendance System
+# Face Attendance — security baseline
 
-This project implements a face recognition-based attendance system using Python and OpenCV. It provides a web interface to mark and display attendance records using facial recognition.
+A consent-based, single-account face verification demo using Flask, SQLite and OpenCV LBPH. Not a production biometric attendance system: no liveness detection, verified student identity, model calibration, distributed rate limiting, or manual attendance workflow. Do not use for grading or employment decisions.
 
-## 📁 Project Structure
-├──app.py # Main Flask application
-├── train.py # Script to train the face recognizer
-├── trainer.yml # Trained face recognizer model
-├── labels.pickle # Encoded labels for known faces
-├── requirements.txt # Python dependencies
-├── templates/
-│ └── attendance.html # Webpage to show attendance
-├── static/
-│ └── style.css # Styling for the attendance page
-└── README.md # Project documentation
+## Run locally
 
+Python 3.11 or 3.12 recommended.
 
-## 🚀 Features
+```sh
+python -m venv .venv
+# Activate the environment for your OS
+python -m pip install -r requirements.txt
+export SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex(32))')
+python app.py
+```
 
-- Face recognition using OpenCV
-- Attendance recording via webcam
-- Web interface to view attendance
-- Easy-to-train system with new faces
+PowerShell: `$env:SECRET_KEY = python -c "import secrets; print(secrets.token_hex(32))"`.
+Open http://127.0.0.1:5000. Register with synthetic details, consent, and capture three images of your own face. Sign in to verify attendance. Records are unique per account per UTC day. Delete your facial model from the attendance page.
 
-## 🛠️ Installation
+## Privacy and migration
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/your-username/face-attendance-system.git
-   cd face-attendance-system
+Old CSVs, face images and global model are not imported. Untrack them separately with `git rm -r --ignore-unmatch dataset` and `git rm --ignore-unmatch attendance.csv users.csv labels.pickle trainer.yml`. Do not publish personal data. Coordinate removal from Git history with repository owners; deleting tracked files does not remove old commits. Private SQLite contains biometric models and personal details; restrict filesystem access, never upload it, and establish retention/deletion procedures. Model deletion does not erase backups or attendance history.
 
-2. Create a virtual environment (optional but recommended):
-    python -m venv venv
-    source venv/bin/activate  # On Windows use `venv\Scripts\activate`
+## Testing
 
-3. Install dependencies:
-   pip install -r requirements.txt
+`python -m pip install pytest` then `python -m pytest -q`.
 
-   
-##  🧠 Training the Model
-1. Add training images in a folder structure like:
-    dataset/
-    ├── person1/
-    │   ├── img1.jpg
-    │   └── img2.jpg
-    ├── person2/
-        ├── img1.jpg
-        └── img2.jpg
+## Deployment
 
-2. Run the training script:
-   python train.py
+Render configuration is a disposable demonstration only. Free instances have ephemeral storage; data can be lost during restarts/deployments. HTTPS is required for remote browser camera access. Use local storage for local testing, and do not publicly deploy with actual student data until access controls, enrollment verification, storage encryption, liveness and model evaluation are addressed.
 
-This will generate trainer.yml and labels.pickle.
+## Changes from the previous version
 
-##  💻 Running the App
-https://face-recognition-attendance-system-6.onrender.com
-
+This baseline replaces the old admin/student portal with a single authenticated student workflow. Admin features will be reintroduced with role-based access in a later phase. The old `database.py` and unused portal templates are removed. Untrack `face_attendance.db` and `__pycache__/` separately; review the project report for personal information before publishing.
