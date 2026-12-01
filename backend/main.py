@@ -1,0 +1,253 @@
+import hmac
+import os
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+import jwt
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.security import HTTPBearer
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
+from .database import Base, User, AttendanceSession, Attendance, make_engine
+from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
+from .database import RefreshToken
+from vision import enroll, verify, VisionError
+
+ROOT = Path(__file__).resolve().parents[1]
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+class Login(BaseModel):
+    enrollment: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=12, max_length=128)
+
+class Registration(Login):
+    name: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=3, max_length=200)
+    branch: str
+    year: str
+    consent: bool
+
+class Refresh(BaseModel):
+    refresh_token: str = Field(min_length=32, max_length=200)
+
+class SessionCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+def create_app(database_url=None, secret=None, *, init_schema=False, secure=None):
+    secret = secret or os.environ.get('SECRET_KEY', '')
+    if len(secret) < 32:
+        raise RuntimeError('Set SECRET_KEY to at least 32 random characters.')
+    url = database_url or os.environ.get('DATABASE_URL')
+    if not url:
+        raise RuntimeError('Set DATABASE_URL; see .env.example.')
+    engine = make_engine(url)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    secure = os.environ.get('COOKIE_SECURE') == '1' if secure is None else secure
+    @asynccontextmanager
+    async def lifespan(app):
+        if init_schema:
+            Base.metadata.create_all(engine)
+        yield
+        engine.dispose()
+    app = FastAPI(title='Face Attendance API', version='1.0.0', lifespan=lifespan)
+    app.add_middleware(SessionMiddleware, secret_key=secret, https_only=secure, same_site='lax', max_age=900)
+    app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
+    templates = Jinja2Templates(directory=ROOT / 'templates')
+    def db():
+        with factory() as session:
+            yield session
+    def current(request: Request, session=Depends(db)):
+        auth = request.headers.get('Authorization', '')
+        if auth:
+            try:
+                if not auth.startswith('Bearer '): raise ValueError()
+                claims = jwt.decode(auth[7:], secret, algorithms=['HS256'], issuer='face-attendance', options={'require':['exp','iat','sub','iss','typ']})
+                if claims['typ'] != 'access': raise ValueError()
+                user_id = int(claims['sub'])
+            except (jwt.PyJWTError, ValueError, TypeError):
+                raise HTTPException(401, 'Invalid access token')
+        else:
+            user_id = request.session.get('uid')
+        user = session.get(User, user_id) if user_id else None
+        if user is None: raise HTTPException(401, 'Sign in required')
+        return user
+    def admin(user=Depends(current)):
+        if user.role != 'admin': raise HTTPException(403, 'Administrator required')
+        return user
+    def student(user=Depends(current)):
+        if user.role != 'student': raise HTTPException(403, 'Student required')
+        return user
+    async def csrf(request: Request):
+        # Browser routes always require CSRF, even if a bearer token is supplied.
+        token = request.headers.get('X-CSRF-Token')
+        if not token:
+            token = (await request.form()).get('csrf_token', '')
+        if not isinstance(token, str) or not request.session.get('csrf') or not hmac.compare_digest(request.session['csrf'], token):
+            raise HTTPException(403, 'Invalid CSRF token')
+    def api_bearer(request: Request, credentials=Depends(HTTPBearer(auto_error=False))):
+        if credentials is None or not request.headers.get('Authorization', '').startswith('Bearer '):
+            raise HTTPException(401, 'Bearer token required')
+    def page(request, template, **context):
+        return templates.TemplateResponse(request=request, name=template, context={
+            'csrf_token': lambda: request.session.setdefault('csrf', secrets.token_hex(32)),
+            'get_flashed_messages': lambda: [request.session.pop('message')] if 'message' in request.session else [], **context})
+    def redirect(path): return RedirectResponse(path, status_code=303)
+    def login(session, enrollment, password):
+        user = session.scalar(select(User).where(User.enrollment == enrollment.strip().upper()))
+        if not user or not valid_password(user.password_hash, password):
+            raise HTTPException(401, 'Invalid credentials')
+        return user
+    def register_account(session, data):
+        if not data.consent or '@' not in data.email or data.branch not in ('CSE','ECE','ME','CE') or data.year not in ('1','2','3','4') or not data.name.strip() or not data.enrollment.strip():
+            raise HTTPException(400, 'Invalid registration or missing consent')
+        user = User(name=data.name.strip(), enrollment=data.enrollment.strip().upper(), email=data.email.strip().lower(), branch=data.branch, year=data.year, password_hash=password_hash(data.password), consent_at=now(), role='student')
+        session.add(user)
+        try: session.commit()
+        except IntegrityError:
+            session.rollback(); raise HTTPException(409, 'Account already exists')
+        return user
+    def profile(user):
+        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':user.model is not None}
+    @app.middleware('http')
+    async def headers(request, call_next):
+        # Reject oversized bodies before multipart parsing, including chunked requests.
+        if request.method in ('POST','PUT','PATCH'):
+            length = request.headers.get('content-length')
+            if length is None: return JSONResponse({'error':'Content-Length required'},411)
+            try:
+                if int(length) < 0 or int(length) > 2*1024*1024: return JSONResponse({'error':'Payload too large'},413)
+            except ValueError: return JSONResponse({'error':'Invalid Content-Length'},400)
+        response = await call_next(request)
+        response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
+        return response
+    @app.exception_handler(HTTPException)
+    async def http_error(request, exc):
+        return JSONResponse({'error':exc.detail}, status_code=exc.status_code, headers=exc.headers)
+    @app.get('/health')
+    def health(session=Depends(db)):
+        try: session.execute(text('SELECT 1'))
+        except SQLAlchemyError: return JSONResponse({'status':'unavailable'},503)
+        return {'status':'ok'}
+    @app.get('/', response_class=HTMLResponse)
+    def front(request: Request): return page(request,'front.html')
+    @app.get('/register', response_class=HTMLResponse)
+    def register(request: Request): return page(request,'register.html')
+    @app.post('/register', dependencies=[Depends(csrf)])
+    async def register_form(request: Request, session=Depends(db)):
+        try:
+            form = dict(await request.form()); form['consent'] = form.get('consent') == 'yes'
+            data = Registration(**form)
+            user = await run_in_threadpool(register_account, session, data)
+        except (ValueError, HTTPException):
+            request.session['message'] = 'Registration failed. Check fields, consent and account details.'
+            return redirect('/register')
+        request.session.clear(); request.session['uid'] = user.id
+        return redirect('/capture')
+    @app.post('/verify_user', dependencies=[Depends(csrf)])
+    async def verify_user(request: Request, session=Depends(db)):
+        form = await request.form()
+        try: user = await run_in_threadpool(login, session, str(form.get('enrollment','')), str(form.get('password','')))
+        except HTTPException:
+            request.session['message'] = 'Invalid credentials.'; return redirect('/')
+        request.session.clear(); request.session['uid'] = user.id
+        return redirect('/admin' if user.role=='admin' else '/attendance' if user.model else '/capture')
+    @app.post('/logout', dependencies=[Depends(csrf)])
+    def logout(request: Request): request.session.clear(); return redirect('/')
+    @app.get('/capture')
+    def capture(request: Request, user=Depends(student)):
+        return redirect('/attendance') if user.model else page(request,'capture.html',username=user.name)
+    @app.get('/attendance')
+    def attendance(request: Request, user=Depends(student)):
+        return page(request,'attendance.html',username=user.name) if user.model else redirect('/capture')
+    @app.post('/save_image', dependencies=[Depends(csrf)])
+    async def save_image(request: Request, user=Depends(student), session=Depends(db)):
+        form = await request.form()
+        if user.model: raise HTTPException(409,'Already enrolled')
+        try:
+            files = form.getlist('images')
+            if len(files)!=3 or any(not hasattr(f,'read') for f in files): raise VisionError('Three images required')
+            model = await run_in_threadpool(enroll,[await f.read(512001) for f in files])
+        except VisionError as exc: raise HTTPException(400,str(exc))
+        from sqlalchemy import update
+        result = session.execute(update(User).where(User.id==user.id,User.model.is_(None)).values(model=model))
+        session.commit()
+        if not result.rowcount: raise HTTPException(409,'Already enrolled')
+        return {'ok':True}
+    @app.post('/mark_attendance', dependencies=[Depends(csrf)])
+    async def mark_attendance(request: Request,user=Depends(student),session=Depends(db)):
+        if not user.model: raise HTTPException(409,'Enroll first')
+        form = await request.form(); image=form.get('image'); model=user.model
+        try:
+            if not hasattr(image,'read') or not await run_in_threadpool(verify,await image.read(512001),model): raise HTTPException(422,'Verification failed')
+        except VisionError as exc: raise HTTPException(400,str(exc))
+        active=session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1).with_for_update())
+        if active is None: raise HTTPException(409,'No open attendance session')
+        refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
+        if refreshed.model != model: raise HTTPException(409,'Enrollment changed')
+        session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
+        try: session.commit(); created=True
+        except IntegrityError: session.rollback(); created=False
+        return {'ok':True,'created':created}
+    @app.get('/get_attendance')
+    def get_attendance(user=Depends(student),session=Depends(db)):
+        return [{'Name':user.name,'Time':r.marked_at} for r in session.scalars(select(Attendance).where(Attendance.user_id==user.id).order_by(Attendance.id.desc()))]
+    @app.post('/delete_enrollment', dependencies=[Depends(csrf)])
+    def delete_enrollment(user=Depends(student),session=Depends(db)):
+        user.model=None; session.commit(); return redirect('/capture')
+    @app.get('/admin')
+    def admin_page(request: Request,user=Depends(admin),session=Depends(db)):
+        return page(request,'admin.html',sessions=session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all(),students=session.scalars(select(User).where(User.role=='student')).all())
+    def open_session(session,title):
+        title=title.strip()
+        if not title or len(title)>200: raise HTTPException(400,'Invalid title')
+        row=AttendanceSession(title=title,opened_at=now()); session.add(row); session.commit(); return row
+    def close_session(session,session_id):
+        row=session.get(AttendanceSession,session_id,with_for_update=True)
+        if not row: raise HTTPException(404,'Session not found')
+        if row.closed_at is None: row.closed_at=now(); session.commit()
+        return row
+    @app.post('/admin/sessions', dependencies=[Depends(csrf)])
+    async def admin_open(request:Request,user=Depends(admin),session=Depends(db)):
+        open_session(session,str((await request.form()).get('title',''))); return redirect('/admin')
+    @app.post('/admin/sessions/{session_id}/close', dependencies=[Depends(csrf)])
+    def admin_close(session_id:int,user=Depends(admin),session=Depends(db)):
+        close_session(session,session_id); return redirect('/admin')
+    @app.post('/api/v1/auth/register',status_code=201)
+    def api_register(data:Registration,session=Depends(db)): return profile(register_account(session,data))
+    @app.post('/api/v1/auth/login')
+    def api_login(data:Login,session=Depends(db)):
+        a,r=issue_tokens(session,login(session,data.enrollment,data.password),secret); return {'access_token':a,'refresh_token':r,'token_type':'bearer'}
+    @app.post('/api/v1/auth/refresh')
+    def api_refresh(data:Refresh,session=Depends(db)):
+        uid=consume_refresh(session,data.refresh_token); user=session.get(User,uid) if uid else None
+        if not user: raise HTTPException(401,'Invalid refresh token')
+        a,r=issue_tokens(session,user,secret); return {'access_token':a,'refresh_token':r,'token_type':'bearer'}
+    @app.post('/api/v1/auth/logout')
+    def api_logout(data:Refresh,session=Depends(db)):
+        consume_refresh(session,data.refresh_token); return {'ok':True}
+    @app.get('/api/v1/me',dependencies=[Depends(api_bearer)])
+    def api_me(user=Depends(current)): return profile(user)
+    @app.get('/api/v1/admin/students',dependencies=[Depends(api_bearer)])
+    def api_students(user=Depends(admin),session=Depends(db)):
+        return [profile(row) for row in session.scalars(select(User).where(User.role=='student'))]
+    @app.post('/api/v1/admin/sessions',dependencies=[Depends(api_bearer)],status_code=201)
+    def api_open(data:SessionCreate,user=Depends(admin),session=Depends(db)):
+        row=open_session(session,data.title); return {'id':row.id,'title':row.title}
+    @app.post('/api/v1/admin/sessions/{session_id}/close',dependencies=[Depends(api_bearer)])
+    def api_close(session_id:int,user=Depends(admin),session=Depends(db)):
+        return {'closed_at':close_session(session,session_id).closed_at}
+    @app.get('/api/v1/admin/sessions/{session_id}/attendance',dependencies=[Depends(api_bearer)])
+    def api_records(session_id:int,user=Depends(admin),session=Depends(db)):
+        return [{'student':name,'enrollment':enrollment,'marked_at':marked} for name,enrollment,marked in session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id))]
+    return app

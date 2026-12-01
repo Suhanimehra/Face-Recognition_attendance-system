@@ -1,34 +1,44 @@
-# Face Attendance — security baseline
+# Face Attendance — P1
 
-A consent-based, single-account face verification demo using Flask, SQLite and OpenCV LBPH. Not a production biometric attendance system: no liveness detection, verified student identity, model calibration, distributed rate limiting, or manual attendance workflow. Do not use for grading or employment decisions.
+A consent-based face-verification portfolio demo. FastAPI serves the existing browser interface and versioned JSON APIs. SQLAlchemy and Alembic manage the database; PostgreSQL is the deployment target. The existing LBPH engine is retained until P2. This is not suitable for consequential attendance decisions: recognition thresholds are uncalibrated, spoofing protection is absent and independent identity verification is not implemented.
 
-## Run locally
+## Local setup (PowerShell)
 
-Python 3.11 or 3.12 recommended.
-
-```sh
-python -m venv .venv
-# Activate the environment for your OS
-python -m pip install -r requirements.txt
-export SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex(32))')
+```powershell
+python -m pip install -r requirements.txt -r requirements-dev.txt
+$env:SECRET_KEY = python -c "import secrets; print(secrets.token_hex(32))"
+$env:DATABASE_URL = 'sqlite:///./p1_local.db'
+python -m alembic upgrade head
+python -m backend.create_admin
 python app.py
 ```
 
-PowerShell: `$env:SECRET_KEY = python -c "import secrets; print(secrets.token_hex(32))"`.
-Open http://127.0.0.1:5000. Register with synthetic details, consent, and capture three images of your own face. Sign in to verify attendance. Records are unique per account per UTC day. Delete your facial model from the attendance page.
+SQLite is supported for development only. For PostgreSQL, set `DATABASE_URL` to a PostgreSQL connection URL (e.g. `postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres?sslmode=require`). Use the Supabase direct connection or session pooler, not the transaction pooler. URL-encode special characters in credentials. Run the migration and administrator creation again for the new database. Environment variables are not loaded from `.env` automatically. Do not commit credentials.
 
-## Privacy and migration
+The schema is new: P0 accounts, attendance and facial models are not imported. Back up the old database; users must register and enroll again. No legacy files are required. Models are stored in the configured database, not in the source tree. Treat them as sensitive biometric data and limit database access; application-level encryption and retention controls are future work.
 
-Old CSVs, face images and global model are not imported. Untrack them separately with `git rm -r --ignore-unmatch dataset` and `git rm --ignore-unmatch attendance.csv users.csv labels.pickle trainer.yml`. Do not publish personal data. Coordinate removal from Git history with repository owners; deleting tracked files does not remove old commits. Private SQLite contains biometric models and personal details; restrict filesystem access, never upload it, and establish retention/deletion procedures. Model deletion does not erase backups or attendance history.
+Open http://127.0.0.1:5000. Sign in with the administrator enrollment number and password created by the CLI, open an attendance session, then sign out. Register a student and capture three distinct images. Students mark attendance for the most recently opened active session; close old sessions in the admin page. Duplicate attendance for a student/session is prevented by a database constraint. Close the session when finished. Camera access requires localhost or HTTPS. Browser sessions use signed HttpOnly cookies, CSRF checks and a 15-minute session-cookie lifetime. Sign out after use.
 
-## Testing
+## APIs
 
-`python -m pip install pytest` then `python -m pytest -q`.
+Swagger UI: `/docs`. The JSON endpoints use 15-minute JWT access tokens and opaque, single-use rotating refresh tokens (7 days). Login uses an enrollment number and password. Use Bearer authorization for protected JSON endpoints. API logout revokes the provided refresh token; existing access tokens remain valid until expiry. Browser endpoints continue to support camera enrollment and attendance with session cookies and CSRF tokens; JSON equivalents for camera uploads and student attendance are planned for the React integration. Public registration creates students only. Administrator accounts must be created through the CLI.
+
+- `POST /api/v1/auth/register`, `/login`, `/refresh`, `/logout` (under `/api/v1/auth`)
+- `GET /api/v1/me`
+- `GET /api/v1/admin/students`
+- `POST /api/v1/admin/sessions`
+- `POST /api/v1/admin/sessions/{session_id}/close`
+- `GET /api/v1/admin/sessions/{session_id}/attendance`
+- `GET /health`
+
+## Tests
+
+```powershell
+python -m pytest -v
+```
+
+Tests use isolated SQLite databases and mock vision for workflow tests. Test real webcam operation, PostgreSQL migrations, TLS and recognition performance separately before any public deployment.
 
 ## Deployment
 
-Render configuration is a disposable demonstration only. Free instances have ephemeral storage; data can be lost during restarts/deployments. HTTPS is required for remote browser camera access. Use local storage for local testing, and do not publicly deploy with actual student data until access controls, enrollment verification, storage encryption, liveness and model evaluation are addressed.
-
-## Changes from the previous version
-
-This baseline replaces the old admin/student portal with a single authenticated student workflow. Admin features will be reintroduced with role-based access in a later phase. The old `database.py` and unused portal templates are removed. Untrack `face_attendance.db` and `__pycache__/` separately; review the project report for personal information before publishing.
+Render and Docker configurations are included. Configure `DATABASE_URL`, a strong `SECRET_KEY` and `COOKIE_SECURE=1` for HTTPS deployment. The startup command migrates the schema and starts Uvicorn. Do not publish real student biometric data. Rate limiting, email/identity verification, calibrated thresholds, liveness, and secure data retention policies remain necessary before public use.
