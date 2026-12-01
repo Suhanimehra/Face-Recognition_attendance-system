@@ -21,7 +21,9 @@ from .database import Base, User, AttendanceSession, Attendance, make_engine
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken
 from vision import enroll, verify, VisionError
+from dotenv import load_dotenv
 
+load_dotenv()
 ROOT = Path(__file__).resolve().parents[1]
 def now():
     return datetime.now(timezone.utc).isoformat()

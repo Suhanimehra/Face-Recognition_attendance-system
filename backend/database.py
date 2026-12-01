@@ -1,7 +1,9 @@
 from sqlalchemy import create_engine, ForeignKey, String, Text, LargeBinary, UniqueConstraint, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
+from dotenv import load_dotenv
 
+load_dotenv()
 class Base(DeclarativeBase):
     pass
 
