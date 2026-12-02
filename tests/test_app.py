@@ -140,3 +140,20 @@ def test_server_rendered_workspace(client):
     client.post('/logout',data={'csrf_token':csrf(client)})
     client.post('/register',data={**DATA,'consent':'yes','csrf_token':csrf(client)})
     assert client.get('/admin/sessions/1/records').status_code == 403
+
+
+def test_rate_limit_and_headers(client):
+    for _ in range(10):
+        assert client.post('/api/v1/auth/login',json={'enrollment':'UNKNOWN','password':DATA['password']}).status_code == 401
+    assert client.post('/api/v1/auth/login',json={'enrollment':'UNKNOWN','password':DATA['password']}).status_code == 429
+    assert 'camera=(self)' in client.get('/').headers['Permissions-Policy']
+
+
+def test_export_and_readiness(client, monkeypatch):
+    assert client.get('/admin/sessions/1/export.csv').status_code == 401
+    client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']})
+    client.post('/admin/sessions',data={'csrf_token':csrf(client),'title':'Export demo'})
+    result=client.get('/admin/sessions/1/export.csv')
+    assert result.status_code == 200 and 'Student,Enrollment,Marked at (UTC)' in result.text
+    monkeypatch.setattr('backend.main.check_ready',lambda: None)
+    assert client.get('/ready').json() == {'status':'ready'}
