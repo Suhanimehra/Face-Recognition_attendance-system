@@ -10,7 +10,14 @@ window.addEventListener('pagehide', stop);
 document.querySelector('#start').addEventListener('click', async () => {
   try {
     stop();
-    stream = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480}, audio: false});
+    stream = await navigator.mediaDevices.getUserMedia({
+    video: {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        facingMode: "user"
+    },
+    audio: false
+});    
     camera.srcObject = stream;
     await camera.play();
     capture.disabled = false;
@@ -33,9 +40,10 @@ capture.addEventListener('click', async () => {
   try {
     if (!camera.videoWidth) throw Error('Camera not ready.');
     const canvas = document.createElement('canvas');
-    canvas.width = 640; canvas.height = Math.round(640 * camera.videoHeight / camera.videoWidth);
+    canvas.width = Math.min(camera.videoWidth, 1280);
+    canvas.height = Math.round(canvas.width * camera.videoHeight / camera.videoWidth);
     canvas.getContext('2d').drawImage(camera, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
     if (!blob) throw Error('Capture failed.');
     const form = new FormData();
     const enroll = main.dataset.mode === 'enroll';
@@ -48,7 +56,7 @@ capture.addEventListener('click', async () => {
       method: 'POST', headers: {'X-CSRF-Token': main.dataset.csrf}, body: form
     });
     const result = await response.json();
-    if (!response.ok) throw Error(result.error || 'Request failed.');
+    if (!response.ok) throw Error(result.error || (typeof result.detail === 'string' ? result.detail : 'Request failed.'));
     if (enroll) { stop(); location.assign('/attendance'); return; }
     status.textContent = result.created ? 'Attendance recorded.' : 'Already marked for this session.';
     await records();

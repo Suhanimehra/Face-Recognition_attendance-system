@@ -42,3 +42,27 @@ Tests use isolated SQLite databases and mock vision for workflow tests. Test rea
 ## Deployment
 
 Render and Docker configurations are included. Configure `DATABASE_URL`, a strong `SECRET_KEY` and `COOKIE_SECURE=1` for HTTPS deployment. The startup command migrates the schema and starts Uvicorn. Do not publish real student biometric data. Rate limiting, email/identity verification, calibrated thresholds, liveness, and secure data retention policies remain necessary before public use.
+
+## P2: SFace verification (prototype)
+
+Use the pretrained OpenCV Zoo models `face_detection_yunet_2023mar.onnx` and
+`face_recognition_sface_2021dec.onnx`. Download the actual ONNX files (not Git LFS
+pointer files) from https://github.com/opencv/opencv_zoo into `models/`.
+Alternatively set `FACE_MODEL_DIR` to their directory. They are not bundled or
+committed. Generate a separate persistent encryption key with
+`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+and place it in `.env` as `BIOMETRIC_KEY`. Losing the key requires re-enrollment;
+keep a secure backup. Never commit the key. Existing LBPH enrollments are replaced
+only after a successful new enrollment; existing attendance records are retained.
+
+The pipeline detects exactly one face, checks framing, lighting and blur, aligns
+five landmarks, extracts normalized 128-dimensional SFace embeddings and stores
+an encrypted centroid of three consistent samples. The default cosine threshold
+0.5 is a provisional configuration, not a measured accuracy claim. It must be
+validated with representative, consented held-out genuine/impostor pairs.
+`python evaluation/metrics.py private_data/pairs.csv --threshold 0.5` reports
+FAR, FRR, approximate EER and ROC-AUC from a CSV with `score,genuine` columns.
+Do not commit evaluation data. No liveness or presentation-attack detection is
+implemented; static photos may be accepted. This is a portfolio prototype, not
+suitable for consequential attendance decisions. A manual alternative is needed.
+Cloud deployment must provision both model files and the persistent encryption key.

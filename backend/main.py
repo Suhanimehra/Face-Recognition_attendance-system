@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from .database import Base, User, AttendanceSession, Attendance, make_engine
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken
-from vision import enroll, verify, VisionError
+from vision import enroll, verify, VisionError, is_current
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -120,7 +120,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             session.rollback(); raise HTTPException(409, 'Account already exists')
         return user
     def profile(user):
-        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':user.model is not None}
+        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':is_current(user.model)}
     @app.middleware('http')
     async def headers(request, call_next):
         # Reject oversized bodies before multipart parsing, including chunked requests.
@@ -163,32 +163,32 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except HTTPException:
             request.session['message'] = 'Invalid credentials.'; return redirect('/')
         request.session.clear(); request.session['uid'] = user.id
-        return redirect('/admin' if user.role=='admin' else '/attendance' if user.model else '/capture')
+        return redirect('/admin' if user.role=='admin' else '/attendance' if is_current(user.model) else '/capture')
     @app.post('/logout', dependencies=[Depends(csrf)])
     def logout(request: Request): request.session.clear(); return redirect('/')
     @app.get('/capture')
     def capture(request: Request, user=Depends(student)):
-        return redirect('/attendance') if user.model else page(request,'capture.html',username=user.name)
+        return redirect('/attendance') if is_current(user.model) else page(request,'capture.html',username=user.name)
     @app.get('/attendance')
     def attendance(request: Request, user=Depends(student)):
-        return page(request,'attendance.html',username=user.name) if user.model else redirect('/capture')
+        return page(request,'attendance.html',username=user.name) if is_current(user.model) else redirect('/capture')
     @app.post('/save_image', dependencies=[Depends(csrf)])
     async def save_image(request: Request, user=Depends(student), session=Depends(db)):
         form = await request.form()
-        if user.model: raise HTTPException(409,'Already enrolled')
+        if is_current(user.model): raise HTTPException(409,'Already enrolled')
         try:
             files = form.getlist('images')
             if len(files)!=3 or any(not hasattr(f,'read') for f in files): raise VisionError('Three images required')
             model = await run_in_threadpool(enroll,[await f.read(512001) for f in files])
         except VisionError as exc: raise HTTPException(400,str(exc))
         from sqlalchemy import update
-        result = session.execute(update(User).where(User.id==user.id,User.model.is_(None)).values(model=model))
+        result = session.execute(update(User).where(User.id==user.id,User.model == user.model).values(model=model))
         session.commit()
         if not result.rowcount: raise HTTPException(409,'Already enrolled')
         return {'ok':True}
     @app.post('/mark_attendance', dependencies=[Depends(csrf)])
     async def mark_attendance(request: Request,user=Depends(student),session=Depends(db)):
-        if not user.model: raise HTTPException(409,'Enroll first')
+        if not is_current(user.model): raise HTTPException(409,'Enroll first')
         form = await request.form(); image=form.get('image'); model=user.model
         try:
             if not hasattr(image,'read') or not await run_in_threadpool(verify,await image.read(512001),model): raise HTTPException(422,'Verification failed')

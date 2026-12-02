@@ -28,3 +28,6 @@ users.csv
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Downloaded pretrained model weights
+models/
