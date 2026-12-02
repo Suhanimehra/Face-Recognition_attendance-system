@@ -26,7 +26,7 @@ from .database import AccountAudit
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken, ClassGroup, Subject, ClassMember, SessionMember, AttendanceAudit
 from .attendance import active_sessions, roster_rows, effective_status
-from vision import enroll, verify, VisionError, is_current, check_ready
+from vision import enroll, verify, VisionError, is_current, check_ready, embedding, VisionBusy
 from .limits import RateLimiter
 from dotenv import load_dotenv
 
@@ -148,7 +148,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             try:
                 if int(length) < 0 or int(length) > 2*1024*1024: return JSONResponse({'error':'Payload too large'},413)
             except ValueError: return JSONResponse({'error':'Invalid Content-Length'},400)
-        limits = {'/profile/password': 5, '/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
+        limits = {'/profile/password': 5, '/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/capture/sample': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
         limit = limits.get(request.url.path)
         rate_path = request.url.path
         if rate_path.startswith('/admin/students/'):
@@ -226,6 +226,18 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         available = session.scalars(active_sessions(session,user.id,now())).all()
         active = available[0] if available else None
         return page(request,'attendance.html',username=user.name,active=active,available=available)
+    @app.post('/capture/sample', dependencies=[Depends(csrf)])
+    async def validate_sample(request: Request, user=Depends(student)):
+        if is_current(user.model): raise HTTPException(409, 'Already enrolled')
+        form = await request.form()
+        image = form.get('image')
+        if not hasattr(image, 'read'): raise HTTPException(400, 'Image required')
+        try:
+            await run_in_threadpool(embedding, await image.read(512001))
+        except VisionBusy as exc: raise HTTPException(503, str(exc))
+        except VisionError as exc: raise HTTPException(400, str(exc))
+        return {'ok': True}
+
     @app.post('/save_image', dependencies=[Depends(csrf)])
     async def save_image(request: Request, user=Depends(student), session=Depends(db)):
         form = await request.form()
@@ -234,6 +246,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             files = form.getlist('images')
             if len(files)!=3 or any(not hasattr(f,'read') for f in files): raise VisionError('Three images required')
             model = await run_in_threadpool(enroll,[await f.read(512001) for f in files])
+        except VisionBusy as exc: raise HTTPException(503,str(exc))
         except VisionError as exc: raise HTTPException(400,str(exc))
         from sqlalchemy import update
         result = session.execute(update(User).where(User.id==user.id,User.model == user.model,User.auth_version==user.auth_version,User.active.is_(True)).values(model=model))
@@ -246,6 +259,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         form = await request.form(); image=form.get('image'); model=user.model
         try:
             if not hasattr(image,'read') or not await run_in_threadpool(verify,await image.read(512001),model): raise HTTPException(422,'Verification failed')
+        except VisionBusy as exc: raise HTTPException(503,str(exc))
         except VisionError as exc: raise HTTPException(400,str(exc))
         expected = form.get('session_id')
         query = active_sessions(session,user.id,now())
@@ -257,6 +271,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not candidates: raise HTTPException(409,'No eligible open attendance session')
         if expected is None and len(candidates)>1: raise HTTPException(409,'Select an attendance session')
         active = candidates[0]
+        if active.closed_at or (active.ends_at and active.ends_at <= now()):
+            raise HTTPException(409, 'Session has closed')
         member = session.get(SessionMember,(active.id,user.id))
         if member and member.status: raise HTTPException(409,'Attendance has been manually resolved')
         version=user.auth_version
