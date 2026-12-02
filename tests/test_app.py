@@ -301,3 +301,18 @@ def test_browser_session_redirect_and_security_policy(client):
     assert "object-src 'none'" in response.headers['content-security-policy']
     assert '/static/workspace.js' in response.text
     assert client.get('/docs').status_code == 200
+
+
+def test_registration_feedback_preserves_nonsecret_fields(client):
+    data={**DATA,'consent':'yes','csrf_token':csrf(client),'password':'short'}
+    result=client.post('/register',data=data)
+    assert result.status_code==400
+    assert 'Password must contain 12' in result.text
+    assert 'value="DEMO01"' in result.text
+    assert 'value="short"' not in result.text
+    assert client.post('/api/v1/auth/register',json=DATA).status_code==201
+    result=client.post('/register',data={**data,'password':DATA['password']})
+    assert result.status_code==409
+    assert 'An account with these details already exists' in result.text
+    assert 'value="demo@example.invalid"' in result.text
+    assert DATA['password'] not in result.text

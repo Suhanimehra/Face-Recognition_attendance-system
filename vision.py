@@ -45,7 +45,9 @@ def _models():
     if not detector.is_file() or not recognizer.is_file():
         raise VisionError('Face models are missing. Contact the administrator.')
     try:
-        return (cv2.FaceDetectorYN.create(str(detector), '', (320, 320), 0.9, 0.3, 5000),
+        # Avoid CPU oversubscription on small hosted instances.
+        cv2.setNumThreads(1)
+        return (cv2.FaceDetectorYN.create(str(detector), '', (320, 320), 0.85, 0.3, 5000),
                 cv2.FaceRecognizerSF.create(str(recognizer), ''))
     except cv2.error as exc:
         raise VisionError('Face models could not be loaded.') from exc
@@ -76,6 +78,21 @@ def normalize(vector):
     return v / norm
 
 
+def _detect_faces(detector, image):
+    """Detect on a bounded input, then map all landmarks back to source pixels."""
+    h, w = image.shape[:2]
+    scale = min(1.0, 480 / max(h, w))
+    dw, dh = max(1, round(w * scale)), max(1, round(h * scale))
+    frame = cv2.resize(image, (dw, dh), interpolation=cv2.INTER_AREA) if scale < 1 else image
+    detector.setInputSize((dw, dh))
+    _, faces = detector.detect(frame)
+    if faces is not None and len(faces):
+        faces = faces.copy()
+        faces[:, [0, 2, 4, 6, 8, 10, 12]] *= w / dw
+        faces[:, [1, 3, 5, 7, 9, 11, 13]] *= h / dh
+    return faces
+
+
 def _embedding(data):
     if not data or len(data) > 512_000:
         raise VisionError('Invalid image size.')
@@ -86,8 +103,7 @@ def _embedding(data):
         with _LOCK:
             detector, recognizer = _models()
             h, w = image.shape[:2]
-            detector.setInputSize((w, h))
-            _, faces = detector.detect(image)
+            faces = _detect_faces(detector, image)
             if faces is None or len(faces) == 0:
                 raise VisionError('No clear face detected. Center your entire face in the capture area and improve lighting.')
             if len(faces) > 1:

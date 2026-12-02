@@ -68,3 +68,15 @@ def test_face_count_feedback(monkeypatch, faces, message):
     assert ok
     with pytest.raises(vision.VisionError, match=message):
         vision.embedding(image.tobytes())
+
+
+def test_detector_resize_maps_landmarks_back():
+    class Detector:
+        def setInputSize(self, size):
+            assert size == (240,480)
+        def detect(self, image):
+            assert image.shape[:2] == (480,240)
+            return 1, np.array([[20,30,100,120,40,50,80,50,60,70,45,100,75,100,0.91]],dtype=np.float32)
+    faces = vision._detect_faces(Detector(), np.zeros((960,480,3),dtype=np.uint8))
+    np.testing.assert_allclose(faces[0,:14], [40,60,200,240,80,100,160,100,120,140,90,200,150,200])
+    assert faces[0,14] == pytest.approx(0.91)

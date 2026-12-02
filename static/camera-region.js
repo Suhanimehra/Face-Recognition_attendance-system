@@ -21,7 +21,7 @@ function faceGuideRegion(videoWidth, videoHeight, videoRect, guideRect) {
 
 function captureFaceRegion(video, guide) {
   const region = faceGuideRegion(video.videoWidth, video.videoHeight, video.getBoundingClientRect(), guide.getBoundingClientRect());
-  const scale = Math.min(1, 960 / Math.max(region.width, region.height));
+  const scale = Math.min(1, 640 / Math.max(region.width, region.height));
   const width = Math.round(region.width * scale);
   const height = Math.round(region.height * scale);
   if (Math.min(width, height) < 80) throw Error('Camera resolution is too low.');
