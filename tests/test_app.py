@@ -269,3 +269,25 @@ def test_individual_sample_validation(client, monkeypatch):
     assert validate(b'blur').status_code == 400
     assert validate(b'busy').status_code == 503
     assert client.get('/capture', follow_redirects=False).status_code == 200
+
+def test_p8_reports_and_live_sessions(client):
+    assert client.post('/api/v1/auth/register',json=DATA).status_code==201
+    student_token=bearer(auth(client))
+    admin_token=bearer(auth(client,'ADMIN'))
+    assert client.get('/admin/reports',headers=student_token).status_code==403
+    assert client.get('/attendance/live',headers=admin_token).status_code==403
+    assert client.get('/attendance/live',headers=student_token).json()=={'sessions':[]}
+    sid=client.post('/api/v1/admin/sessions',json={'title':'Analytics demo'},headers=admin_token).json()['id']
+    assert client.get('/attendance/live',headers=student_token).json()['sessions'][0]['id']==sid
+    assert client.get('/admin/sessions',headers=admin_token).status_code==200
+    assert client.post(f'/api/v1/admin/sessions/{sid}/close',json={},headers=admin_token).status_code==200
+    assert client.get('/attendance/live',headers=student_token).json()=={'sessions':[]}
+    assert 'Absent' in client.get('/attendance/history',headers=student_token).text
+    assert '0.0%' in client.get('/admin/reports',headers=admin_token).text
+
+def test_p8_percentage():
+    from backend.analytics import summarize, local_time
+    rows=[{'final':True,'status':s} for s in ['present','late','absent','excused']]+[{'final':False,'status':'present'}]
+    assert summarize(rows)['percentage']==66.7
+    assert summarize([])['percentage'] is None
+    assert local_time('2026-12-02T00:00:00+00:00')=='02 Dec 2026, 05:30 IST'
