@@ -82,8 +82,12 @@ def embedding(data):
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             if not 45 <= float(gray.mean()) <= 215:
                 raise VisionError('Improve lighting on your face.')
-            if cv2.Laplacian(gray, cv2.CV_64F).var() < 45:
-                raise VisionError('Image is blurry. Hold still and try again.')
+            blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            blur_threshold = float(os.getenv("FACE_BLUR_THRESHOLD", "25"))
+
+            if blur_score < blur_threshold:
+                raise VisionError(f"Image is blurry ({blur_score:.1f}). ""Hold still and try again."
+    )
             aligned = recognizer.alignCrop(image, row)
             return normalize(recognizer.feature(aligned))
     except cv2.error as exc:
