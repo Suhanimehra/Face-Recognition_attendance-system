@@ -252,3 +252,20 @@ def test_class_subject_management(client):
     assert client.get('/api/v1/me',headers=bearer(auth(client))).status_code==200
     assert client.post('/admin/classes/1/delete',data={'csrf_token':token},headers=bearer(auth(client))).status_code==403
     assert client.post('/admin/classes/1/delete',data={}).status_code==403
+
+
+def test_individual_sample_validation(client, monkeypatch):
+    from vision import VisionError, VisionBusy
+    def sample(data):
+        if data == b'blur': raise VisionError('Image is blurry')
+        if data == b'busy': raise VisionBusy('Camera service busy')
+    monkeypatch.setattr('backend.main.embedding', sample)
+    assert client.post('/capture/sample', files={'image': ('face.jpg', b'good')}).status_code == 403
+    assert client.post('/register', data={**DATA, 'consent':'yes', 'csrf_token':csrf(client)}, follow_redirects=False).status_code == 303
+    token = csrf(client)
+    def validate(data):
+        return client.post('/capture/sample', files={'image':('face.jpg',data)}, headers={'X-CSRF-Token':token})
+    assert validate(b'good').json() == {'ok':True}
+    assert validate(b'blur').status_code == 400
+    assert validate(b'busy').status_code == 503
+    assert client.get('/capture', follow_redirects=False).status_code == 200

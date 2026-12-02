@@ -37,3 +37,16 @@ def test_invalid_inputs_and_legacy(key):
     with pytest.raises(vision.VisionError): vision.embedding(b'not an image')
     with pytest.raises(vision.VisionError): vision.normalize(np.zeros(128))
     with pytest.raises(vision.VisionError): vision.verify(b'a', b'legacy')
+
+
+def test_inference_capacity(monkeypatch):
+    monkeypatch.setattr(vision, '_embedding', lambda data: data)
+    assert vision.embedding(b'good') == b'good'
+    assert vision._INFERENCE.acquire(blocking=False)
+    assert vision._INFERENCE.acquire(blocking=False)
+    try:
+        with pytest.raises(vision.VisionBusy): vision.embedding(b'good')
+    finally:
+        vision._INFERENCE.release()
+        vision._INFERENCE.release()
+    assert vision.embedding(b'good') == b'good'

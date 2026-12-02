@@ -1,7 +1,7 @@
 """Consent-based, account-scoped SFace verification. Never stores input images."""
 import os
 from pathlib import Path
-from threading import Lock
+from threading import Lock, BoundedSemaphore
 from functools import lru_cache
 import cv2
 import numpy as np
@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet, InvalidToken
 PREFIX = b'SFACE1:'
 ROOT = Path(__file__).resolve().parent
 _LOCK = Lock()
+_INFERENCE = BoundedSemaphore(2)
 
 class VisionError(ValueError):
     pass
@@ -75,7 +76,7 @@ def normalize(vector):
     return v / norm
 
 
-def embedding(data):
+def _embedding(data):
     if not data or len(data) > 512_000:
         raise VisionError('Invalid image size.')
     try:
@@ -104,6 +105,19 @@ def embedding(data):
             return normalize(recognizer.feature(aligned))
     except cv2.error as exc:
         raise VisionError('Could not process image.') from exc
+
+
+class VisionBusy(VisionError):
+    pass
+
+
+def embedding(data):
+    if not _INFERENCE.acquire(blocking=False):
+        raise VisionBusy("Camera service busy. Retry shortly.")
+    try:
+        return _embedding(data)
+    finally:
+        _INFERENCE.release()
 
 
 def enroll(images):
