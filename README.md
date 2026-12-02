@@ -66,3 +66,11 @@ Do not commit evaluation data. No liveness or presentation-attack detection is
 implemented; static photos may be accepted. This is a portfolio prototype, not
 suitable for consequential attendance decisions. A manual alternative is needed.
 Cloud deployment must provision both model files and the persistent encryption key.
+
+## P3 React workspace
+
+The new frontend is in `frontend/`. Start the existing backend from the repository root (`python app.py`), then in a second terminal run `cd frontend`, `npm install`, and `npm run dev`. Open the Vite URL (normally http://localhost:5173). The development server proxies `/api` to port 5000; set `BACKEND_URL` in `frontend/.env` if needed. Keep all secrets in the backend root `.env`. The legacy pages remain available on port 5000 during migration.
+
+The React client uses bearer tokens held in memory, rotating refresh tokens and authenticated multipart endpoints. Reloading the browser requires signing in again. Student and admin views are separate; the server enforces roles. The student UI uses the latest active session, matching the existing backend selection policy. Camera access requires localhost or HTTPS. Liveness detection and calibrated accuracy remain outstanding; this is a demonstration, not a production biometric attendance service.
+
+For a production frontend deployment, set up a same-origin `/api/:path*` reverse proxy to the HTTPS backend before publishing the build (`npm run build`, output `frontend/dist`). Do not expose database credentials or encryption keys to Vite. Deployment configuration will be finalized in P4.

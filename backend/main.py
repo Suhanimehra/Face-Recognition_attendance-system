@@ -195,6 +195,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except VisionError as exc: raise HTTPException(400,str(exc))
         active=session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1).with_for_update())
         if active is None: raise HTTPException(409,'No open attendance session')
+        expected = form.get('session_id')
+        if expected is not None and str(active.id) != expected: raise HTTPException(409,'Active session changed; refresh and try again')
         refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
         if refreshed.model != model: raise HTTPException(409,'Enrollment changed')
         session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
@@ -252,4 +254,22 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     @app.get('/api/v1/admin/sessions/{session_id}/attendance',dependencies=[Depends(api_bearer)])
     def api_records(session_id:int,user=Depends(admin),session=Depends(db)):
         return [{'student':name,'enrollment':enrollment,'marked_at':marked} for name,enrollment,marked in session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id))]
+    # React clients use bearer authentication, never browser session cookies.
+    app.add_api_route('/api/v1/student/enrollment', save_image, methods=['POST'], dependencies=[Depends(api_bearer)])
+    app.add_api_route('/api/v1/student/attendance', mark_attendance, methods=['POST'], dependencies=[Depends(api_bearer)])
+    @app.delete('/api/v1/student/enrollment', dependencies=[Depends(api_bearer)])
+    def api_delete_enrollment(user=Depends(student), session=Depends(db)):
+        user.model = None
+        session.commit()
+        return {'ok': True}
+    def session_info(row):
+        return {'id': row.id, 'title': row.title, 'opened_at': row.opened_at, 'closed_at': row.closed_at}
+    @app.get('/api/v1/admin/sessions', dependencies=[Depends(api_bearer)])
+    def api_sessions(user=Depends(admin), session=Depends(db)):
+        return [session_info(row) for row in session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc()))]
+    @app.get('/api/v1/student/overview', dependencies=[Depends(api_bearer)])
+    def api_overview(user=Depends(student), session=Depends(db)):
+        active = session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1))
+        rows = session.execute(select(Attendance, AttendanceSession.title).join(AttendanceSession, Attendance.session_id == AttendanceSession.id).where(Attendance.user_id == user.id).order_by(Attendance.id.desc()))
+        return {'active': session_info(active) if active else None, 'records': [{'session_id': record.session_id, 'title': title, 'marked_at': record.marked_at} for record, title in rows]}
     return app
