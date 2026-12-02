@@ -1,3 +1,6 @@
+import csv
+import io
+import logging
 import hmac
 import os
 import secrets
@@ -8,7 +11,7 @@ from pathlib import Path
 import jwt
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.security import HTTPBearer
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, text
@@ -20,7 +23,8 @@ from pydantic import BaseModel, Field
 from .database import Base, User, AttendanceSession, Attendance, make_engine
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken
-from vision import enroll, verify, VisionError, is_current
+from vision import enroll, verify, VisionError, is_current, check_ready
+from .limits import RateLimiter
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -62,6 +66,10 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             Base.metadata.create_all(engine)
         yield
         engine.dispose()
+    limiter = RateLimiter()
+    logger = logging.getLogger('presence')
+    if secure:
+        check_ready()
     app = FastAPI(title='Face Attendance API', version='1.0.0', lifespan=lifespan)
     app.add_middleware(SessionMiddleware, secret_key=secret, https_only=secure, same_site='lax', max_age=900)
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
@@ -130,8 +138,15 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             try:
                 if int(length) < 0 or int(length) > 2*1024*1024: return JSONResponse({'error':'Payload too large'},413)
             except ValueError: return JSONResponse({'error':'Invalid Content-Length'},400)
+        limits = {'/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
+        limit = limits.get(request.url.path)
+        if request.method == 'POST' and limit and not limiter.allow((request.client.host if request.client else 'unknown', request.url.path), limit):
+            return JSONResponse({'error':'Too many requests; try again shortly'}, 429, headers={'Retry-After':'60','Cache-Control':'no-store'})
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
+        response.headers['Permissions-Policy'] = 'camera=(self), microphone=(), geolocation=()'
+        if secure:
+            response.headers['Strict-Transport-Security'] = 'max-age=31536000'
         return response
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
@@ -141,6 +156,16 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         try: session.execute(text('SELECT 1'))
         except SQLAlchemyError: return JSONResponse({'status':'unavailable'},503)
         return {'status':'ok'}
+    @app.get('/ready')
+    def ready(session=Depends(db)):
+        try:
+            session.execute(text('SELECT 1'))
+            session.execute(select(User.id).limit(1))
+            check_ready()
+        except (SQLAlchemyError, VisionError):
+            logger.warning('Readiness check failed')
+            return JSONResponse({'status':'unavailable'},503)
+        return {'status':'ready'}
     @app.get('/', response_class=HTMLResponse)
     def front(request: Request): return page(request,'front.html')
     @app.get('/login', response_class=HTMLResponse)
@@ -224,6 +249,19 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not row: raise HTTPException(404,'Session not found')
         records=session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id).order_by(Attendance.marked_at.desc())).all()
         return page(request,'records.html',attendance_session=row,records=records,username=user.name)
+    @app.get('/admin/sessions/{session_id}/export.csv')
+    def export_csv(session_id:int,user=Depends(admin),session=Depends(db)):
+        if not session.get(AttendanceSession,session_id):
+            raise HTTPException(404,'Session not found')
+        rows=session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id).order_by(Attendance.marked_at))
+        def safe(value):
+            value=str(value)
+            return "'"+value if value.lstrip().startswith(('=', '+', '-', '@')) or value.startswith(('\t','\r','\n')) else value
+        output=io.StringIO()
+        writer=csv.writer(output)
+        writer.writerow(['Student','Enrollment','Marked at (UTC)'])
+        writer.writerows([safe(v) for v in row] for row in rows)
+        return Response(output.getvalue(), media_type='text/csv', headers={'Content-Disposition':f'attachment; filename=attendance-{session_id}.csv'})
     def open_session(session,title):
         title=title.strip()
         if not title or len(title)>200: raise HTTPException(400,'Invalid title')

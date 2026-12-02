@@ -1,15 +1,19 @@
 services:
   - type: web
     name: face-attendance-app
-    runtime: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: alembic upgrade head && uvicorn backend.main:create_app --factory --host 0.0.0.0 --port $PORT
-    healthCheckPath: /health
+    runtime: docker
+    healthCheckPath: /ready
     plan: free
     envVars:
       - key: SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      - key: BIOMETRIC_KEY
+        sync: false
       - key: COOKIE_SECURE
         value: '1'
+      - key: FACE_BLUR_THRESHOLD
+        value: '20'
+      - key: SFACE_THRESHOLD
+        value: '0.5'

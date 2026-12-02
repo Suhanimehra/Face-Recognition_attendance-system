@@ -50,6 +50,21 @@ def _models():
         raise VisionError('Face models could not be loaded.') from exc
 
 
+def check_ready():
+    _cipher()
+    _threshold()
+    _blur_threshold()
+    _models()
+
+def _blur_threshold():
+    try:
+        value = float(os.getenv("FACE_BLUR_THRESHOLD", "20"))
+        if not np.isfinite(value) or not 0 < value <= 1000:
+            raise ValueError()
+        return value
+    except ValueError as exc:
+        raise VisionError("Invalid blur threshold configuration.") from exc
+
 def normalize(vector):
     v = np.asarray(vector, dtype=np.float32).reshape(-1)
     if v.size != 128 or not np.isfinite(v).all():
@@ -83,11 +98,8 @@ def embedding(data):
             if not 45 <= float(gray.mean()) <= 215:
                 raise VisionError('Improve lighting on your face.')
             blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            blur_threshold = float(os.getenv("FACE_BLUR_THRESHOLD", "25"))
-
-            if blur_score < blur_threshold:
-                raise VisionError(f"Image is blurry ({blur_score:.1f}). ""Hold still and try again."
-    )
+            if blur_score < _blur_threshold():
+                raise VisionError(f'Image is blurry ({blur_score:.1f}). Hold still and try again.')
             aligned = recognizer.alignCrop(image, row)
             return normalize(recognizer.feature(aligned))
     except cv2.error as exc:
