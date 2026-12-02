@@ -19,6 +19,8 @@ class User(Base):
     consent_at: Mapped[str] = mapped_column(String(40))
     role: Mapped[str] = mapped_column(String(20), default='student')
     model: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    active: Mapped[bool] = mapped_column(default=True, server_default="true")
+    auth_version: Mapped[int] = mapped_column(default=0, server_default="0")
 
 class AttendanceSession(Base):
     __tablename__ = 'attendance_sessions'
@@ -96,3 +98,12 @@ def make_engine(url):
         def foreign_keys(connection, _):
             connection.execute('PRAGMA foreign_keys=ON')
     return engine
+
+
+class AccountAudit(Base):
+    __tablename__ = 'account_audit'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), index=True)
+    actor_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
+    action: Mapped[str] = mapped_column(String(50))
+    changed_at: Mapped[str] = mapped_column(String(40))

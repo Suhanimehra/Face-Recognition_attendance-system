@@ -14,13 +14,15 @@ from fastapi.security import HTTPBearer
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, text
+from sqlalchemy import select, text, delete, or_, func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from .database import Base, User, AttendanceSession, Attendance, make_engine
+from .accounts import allowed, revoke, audit
+from .database import AccountAudit
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken, ClassGroup, Subject, ClassMember, SessionMember, AttendanceAudit
 from .attendance import active_sessions, roster_rows, effective_status
@@ -95,6 +97,9 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             user_id = request.session.get('uid')
         user = session.get(User, user_id) if user_id else None
         if user is None: raise HTTPException(401, 'Sign in required')
+        if not allowed(user): raise HTTPException(403, 'Account unavailable')
+        version = claims.get('ver', -1) if auth else request.session.get('ver', -1)
+        if version != user.auth_version: raise HTTPException(401, 'Sign in again')
         return user
     def admin(user=Depends(current)):
         if user.role != 'admin': raise HTTPException(403, 'Administrator required')
@@ -118,9 +123,10 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             'get_flashed_messages': lambda: [request.session.pop('message')] if 'message' in request.session else [], **context})
     def redirect(path): return RedirectResponse(path, status_code=303)
     def login(session, enrollment, password):
-        user = session.scalar(select(User).where(User.enrollment == enrollment.strip().upper()))
+        user = session.scalar(select(User).where(User.enrollment == enrollment.strip().upper()).with_for_update())
         if not user or not valid_password(user.password_hash, password):
             raise HTTPException(401, 'Invalid credentials')
+        if not allowed(user): raise HTTPException(403, 'Account disabled')
         return user
     def register_account(session, data):
         if not data.consent or '@' not in data.email or data.branch not in ('CSE','ECE','ME','CE') or data.year not in ('1','2','3','4') or not data.name.strip() or not data.enrollment.strip():
@@ -132,7 +138,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             session.rollback(); raise HTTPException(409, 'Account already exists')
         return user
     def profile(user):
-        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':is_current(user.model)}
+        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':is_current(user.model),'active':user.active}
     @app.middleware('http')
     async def headers(request, call_next):
         # Reject oversized bodies before multipart parsing, including chunked requests.
@@ -142,9 +148,13 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             try:
                 if int(length) < 0 or int(length) > 2*1024*1024: return JSONResponse({'error':'Payload too large'},413)
             except ValueError: return JSONResponse({'error':'Invalid Content-Length'},400)
-        limits = {'/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
+        limits = {'/profile/password': 5, '/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
         limit = limits.get(request.url.path)
-        if request.method == 'POST' and limit and not limiter.allow((request.client.host if request.client else 'unknown', request.url.path), limit):
+        rate_path = request.url.path
+        if rate_path.startswith('/admin/students/'):
+            rate_path = '/admin/students/:id'
+            limit = 20
+        if request.method == 'POST' and limit and not limiter.allow((request.client.host if request.client else 'unknown', rate_path), limit):
             return JSONResponse({'error':'Too many requests; try again shortly'}, 429, headers={'Retry-After':'60','Cache-Control':'no-store'})
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
@@ -172,7 +182,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def ready(session=Depends(db)):
         try:
             session.execute(text('SELECT 1'))
-            session.execute(select(User.id).limit(1))
+            session.execute(select(User.auth_version).limit(1))
             session.execute(select(AttendanceSession.roster_locked).limit(1))
             session.execute(select(SessionMember.user_id).limit(1))
             check_ready()
@@ -195,15 +205,15 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except (ValueError, HTTPException):
             request.session['message'] = 'Registration failed. Check fields, consent and account details.'
             return redirect('/register')
-        request.session.clear(); request.session['uid'] = user.id
+        request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version
         return redirect('/capture')
     @app.post('/verify_user', dependencies=[Depends(csrf)])
     async def verify_user(request: Request, session=Depends(db)):
         form = await request.form()
         try: user = await run_in_threadpool(login, session, str(form.get('enrollment','')), str(form.get('password','')))
-        except HTTPException:
-            request.session['message'] = 'Invalid credentials.'; return redirect('/')
-        request.session.clear(); request.session['uid'] = user.id
+        except HTTPException as exc:
+            request.session['message'] = str(exc.detail); return redirect('/login')
+        request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version
         return redirect('/admin' if user.role=='admin' else '/attendance' if is_current(user.model) else '/capture')
     @app.post('/logout', dependencies=[Depends(csrf)])
     def logout(request: Request): request.session.clear(); return redirect('/')
@@ -226,7 +236,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             model = await run_in_threadpool(enroll,[await f.read(512001) for f in files])
         except VisionError as exc: raise HTTPException(400,str(exc))
         from sqlalchemy import update
-        result = session.execute(update(User).where(User.id==user.id,User.model == user.model).values(model=model))
+        result = session.execute(update(User).where(User.id==user.id,User.model == user.model,User.auth_version==user.auth_version,User.active.is_(True)).values(model=model))
         session.commit()
         if not result.rowcount: raise HTTPException(409,'Already enrolled')
         return {'ok':True}
@@ -249,8 +259,9 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         active = candidates[0]
         member = session.get(SessionMember,(active.id,user.id))
         if member and member.status: raise HTTPException(409,'Attendance has been manually resolved')
+        version=user.auth_version
         refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
-        if refreshed.model != model: raise HTTPException(409,'Enrollment changed')
+        if not allowed(refreshed) or refreshed.auth_version != version or refreshed.model != model: raise HTTPException(409,'Enrollment changed')
         session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
         try: session.commit(); created=True
         except IntegrityError: session.rollback(); created=False
@@ -298,7 +309,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not title or len(title)>200 or not 1<=duration<=480 or not 0<=late_minutes<=duration: raise HTTPException(400,'Invalid session settings')
         subject=session.get(Subject,subject_id) if subject_id is not None else None
         if subject_id is not None and subject is None: raise HTTPException(404,'Subject not found')
-        query=select(User.id).where(User.role=='student')
+        query=select(User.id).where(User.role=='student', User.active.is_(True))
         if subject: query=query.join(ClassMember,ClassMember.user_id==User.id).where(ClassMember.class_id==subject.class_id)
         ids=session.scalars(query).all()
         if subject and not ids: raise HTTPException(400,'Assign students to the class first')
@@ -424,8 +435,9 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         a,r=issue_tokens(session,login(session,data.enrollment,data.password),secret); return {'access_token':a,'refresh_token':r,'token_type':'bearer'}
     @app.post('/api/v1/auth/refresh')
     def api_refresh(data:Refresh,session=Depends(db)):
-        uid=consume_refresh(session,data.refresh_token); user=session.get(User,uid) if uid else None
-        if not user: raise HTTPException(401,'Invalid refresh token')
+        uid=session.scalar(select(RefreshToken.user_id).where(RefreshToken.digest==digest(data.refresh_token)))
+        user=session.scalar(select(User).where(User.id==uid).with_for_update()) if uid else None
+        if not user or not allowed(user) or consume_refresh(session,data.refresh_token,commit=False)!=uid: raise HTTPException(401,'Invalid refresh token')
         a,r=issue_tokens(session,user,secret); return {'access_token':a,'refresh_token':r,'token_type':'bearer'}
     @app.post('/api/v1/auth/logout')
     def api_logout(data:Refresh,session=Depends(db)):
@@ -465,4 +477,61 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         active = available[0] if available else None
         records=get_attendance(user,session)
         return {'active': session_info(active) if active else None, 'available':[session_info(r) for r in available], 'records': [{'session_id':r['session_id'],'title':r['Session'],'marked_at':r['Time'] or None,'status':r['Status']} for r in records]}
+    @app.get('/profile')
+    def my_profile(request:Request,user=Depends(current)):
+        return page(request,'profile.html',username=user.name,account=user)
+    @app.post('/profile',dependencies=[Depends(csrf)])
+    async def edit_profile(request:Request,user=Depends(current),session=Depends(db)):
+        form=await request.form(); name=str(form.get('name','')).strip()
+        if not 1<=len(name)<=200: request.session['message']='Enter a valid name.'; return redirect('/profile')
+        user.name=name; audit(session,user,user,'profile_updated'); session.commit()
+        request.session['message']='Profile updated.'; return redirect('/profile')
+    @app.post('/profile/password',dependencies=[Depends(csrf)])
+    async def change_password(request:Request,user=Depends(current),session=Depends(db)):
+        form=await request.form(); new=str(form.get('password',''))
+        previous_version=user.auth_version
+        user=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
+        if not allowed(user) or user.auth_version!=previous_version: raise HTTPException(401,'Sign in again')
+        if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('current_password',''))) or not 12<=len(new)<=128 or new!=form.get('confirm'):
+            request.session['message']='Check current password and matching new passwords (12–128 characters).'; return redirect('/profile')
+        user.password_hash=await run_in_threadpool(password_hash,new); revoke(session,user); audit(session,user,user,'password_changed'); session.commit()
+        request.session.clear(); request.session['message']='Password changed. Sign in again.'; return redirect('/login')
+    @app.get('/admin/students')
+    def student_directory(request:Request,q:str='',offset:int=0,user=Depends(admin),session=Depends(db)):
+        q=q[:200].strip(); offset=max(0,offset)
+        query=select(User).where(User.role=='student')
+        if q: query=query.where(or_(*[func.lower(c).contains(q.lower(),autoescape=True) for c in (User.name,User.enrollment,User.email,User.branch,User.year)]))
+        rows=session.scalars(query.order_by(User.name,User.id).offset(offset).limit(51)).all()
+        return page(request,'students.html',username=user.name,students=rows[:50],q=q,offset=offset,more=len(rows)>50)
+    @app.get('/admin/students/{uid}')
+    def student_detail(uid:int,request:Request,user=Depends(admin),session=Depends(db)):
+        target=session.get(User,uid)
+        if not target or target.role!='student': raise HTTPException(404,'Student not found')
+        return page(request,'student_detail.html',username=user.name,account=target,records=get_attendance(target,session),events=session.scalars(select(AccountAudit).where(AccountAudit.user_id==uid).order_by(AccountAudit.id.desc()).limit(100)).all())
+    @app.post('/admin/students/{uid}',dependencies=[Depends(csrf)])
+    async def manage_student(uid:int,request:Request,user=Depends(admin),session=Depends(db)):
+        target=session.scalar(select(User).where(User.id==uid,User.role=='student').with_for_update())
+        if not target: raise HTTPException(404,'Student not found')
+        form=await request.form(); action=form.get('action')
+        if action=='edit':
+            name=str(form.get('name','')).strip(); branch=str(form.get('branch','')); year=str(form.get('year',''))
+            if not 1<=len(name)<=200 or branch not in ('CSE','ECE','ME','CE') or year not in ('1','2','3','4'):
+                request.session['message']='Invalid student details.'; return redirect(f'/admin/students/{uid}')
+            target.name=name; target.branch=branch; target.year=year
+        elif action=='reset_password':
+            new = str(form.get('password',''))
+            if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('admin_password',''))):
+                request.session['message']='Incorrect administrator password.'; return redirect(f'/admin/students/{uid}')
+            if not 12<=len(new)<=128 or new!=form.get('confirm'):
+                request.session['message']='Passwords must match and contain 12–128 characters.'; return redirect(f'/admin/students/{uid}')
+            target.password_hash=await run_in_threadpool(password_hash,new)
+            revoke(session,target)
+        elif action=='deactivate': target.active=False; revoke(session,target)
+        elif action=='activate': target.active=True
+        elif action=='reset_face': target.model=None; revoke(session,target)
+        elif action=='revoke_sessions': revoke(session,target)
+        else:
+            request.session['message']='Invalid action.'; return redirect(f'/admin/students/{uid}')
+        audit(session,target,user,action); session.commit(); request.session['message']='Student account updated.'
+        return redirect(f'/admin/students/{uid}')
     return app

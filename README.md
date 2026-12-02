@@ -80,3 +80,26 @@ Run `python scripts/fetch_models.py` to provision official OpenCV Zoo models loc
 Back up your database and run `python -m alembic upgrade head` before starting the updated app. Revision 0002 adds classes, subjects, class membership, session roster snapshots and correction history without deleting historical records or facial enrollments. Existing open legacy sessions are closed during migration; their expected rosters are unknown, so no historical absences are inferred. Downgrade is deliberately disabled because it would destroy the new audit history.
 
 Administrators can open **Manage classes and subjects**, create a class, add subjects and assign registered students. Open a session with a subject, duration (1–480 minutes) and late cutoff (0–duration minutes). General sessions explicitly include all currently registered students. Membership changes only affect future sessions. Students select an eligible open session. Expired sessions reject new marks automatically; no background scheduler is required. Missing marks become absent on closure or expiration. Manual status corrections require a reason and preserve the original verification timestamp and audit history. CSV and student history reflect effective statuses. Session times are UTC. This remains a demonstration system; no reliable liveness detection is provided.
+
+## P6: Account lifecycle
+
+Back up the database, then run `python -m alembic upgrade head` (revision 0006).
+Registration is immediate; no email delivery or approval is required. Existing
+accounts retain their active/disabled status, passwords, biometric models and
+attendance. Previously pending but active accounts can now sign in.
+
+Visit `/admin/students` for search, pagination, editing name/branch/year,
+activation, facial enrollment reset, password reset, attendance and audit events.
+Enrollment numbers and email addresses are read-only. `/profile` supports name
+and password changes. There is no public password recovery page. If a student
+forgets their password, an administrator must
+verify the student's identity, confirm their own password, and set a matching
+12–128 character replacement password. Communicate it privately and ask the
+student to change it immediately. Password resets revoke existing browser and
+API credentials and record an audit event without storing plaintext passwords.
+A trusted server operator can recover an administrator account using
+`python -m backend.reset_admin_password` with database access.
+
+This remains a self-registration demonstration; claimed student identities are
+not independently verified. Keep the existing biometric key unchanged.
+Rate limits remain per-process. No email service configuration is required.
