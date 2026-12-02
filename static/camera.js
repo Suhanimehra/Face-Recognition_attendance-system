@@ -4,6 +4,8 @@ const camera = document.querySelector('#camera');
 const status = document.querySelector('#status');
 const capture = document.querySelector('#capture');
 const images = [];
+const sessionChoice = document.querySelector('#session-choice');
+sessionChoice?.addEventListener('change', () => { main.dataset.session = sessionChoice.value; });
 let stream;
 const stop = () => stream?.getTracks().forEach(track => track.stop());
 window.addEventListener('pagehide', stop);
@@ -31,7 +33,7 @@ async function records() {
   if (!response.ok) throw Error('Could not load attendance records.');
   list.replaceChildren(...(await response.json()).map(row => {
     const item = document.createElement('li');
-    item.textContent = `${row.Session || 'Attendance'} — ${row.Time}`;
+    item.textContent = `${row.Session || 'Attendance'} — ${row.Status || 'present'}${row.Time ? ' · ' + row.Time : ''}`;
     return item;
   }));
 }

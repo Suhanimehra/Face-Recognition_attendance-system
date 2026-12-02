@@ -157,3 +157,96 @@ def test_export_and_readiness(client, monkeypatch):
     assert result.status_code == 200 and 'Student,Enrollment,Marked at (UTC)' in result.text
     monkeypatch.setattr('backend.main.check_ready',lambda: None)
     assert client.get('/ready').json() == {'status':'ready'}
+
+
+def test_scoped_roster_and_corrections(client, monkeypatch):
+    monkeypatch.setattr('backend.main.enroll',lambda images:b'SFACE1:mock')
+    monkeypatch.setattr('backend.main.verify',lambda image,model:True)
+    first=client.post('/api/v1/auth/register',json=DATA).json()['id']
+    second=client.post('/api/v1/auth/register',json={**DATA,'name':'Other','enrollment':'OTHER','email':'other@example.invalid'}).json()['id']
+    client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']})
+    token=csrf(client)
+    def post(path,**fields): return client.post(path,data={'csrf_token':token,**fields},follow_redirects=False)
+    assert post('/admin/classes',name='Batch A').status_code==303
+    assert post('/admin/classes/1/subjects',name='Python').status_code==303
+    assert post('/admin/classes/1/members',user_id=first,action='add').status_code==303
+    assert client.get('/admin/classes').status_code==200
+    assert post('/admin/sessions',title='Python 1',subject_id=1,duration=60,late_minutes=10).status_code==303
+    assert post('/admin/sessions',title='Python 2',subject_id=1,duration=60,late_minutes=10).status_code==303
+    assert post('/admin/classes/1/members',user_id=first,action='remove').status_code==303
+    assert post('/admin/classes/1/members',user_id=second,action='add').status_code==303
+    admin=bearer(auth(client,'ADMIN'))
+    student=bearer(auth(client)); other=bearer(auth(client,'OTHER'))
+    assert len(client.get('/api/v1/student/overview',headers=student).json()['available'])==2
+    assert client.get('/api/v1/student/overview',headers=other).json()['available']==[]
+    for headers in (student,other):
+        files=[('images',('face.jpg',b'x'+bytes([i]),'image/jpeg')) for i in range(3)]
+        assert client.post('/api/v1/student/enrollment',files=files,headers=headers).status_code==200
+    def mark(headers,sid=None):
+        return client.post('/api/v1/student/attendance',files={'image':('face.jpg',b'face','image/jpeg')},data={'session_id':sid} if sid else {},headers=headers)
+    assert mark(student).status_code==409
+    assert mark(other,1).status_code==409
+    assert mark(student,1).json()['created'] is True
+    assert mark(student,1).json()['created'] is False
+    assert client.get('/api/v1/admin/sessions/1/attendance',headers=admin).json()[0]['status']=='present'
+    assert post('/admin/sessions/2/close').status_code==303
+    assert client.get('/api/v1/admin/sessions/2/attendance',headers=admin).json()[0]['status']=='absent'
+    assert post(f'/admin/sessions/2/records/{first}',status='excused',reason='Medical leave').status_code==303
+    assert 'Medical leave' in client.get('/admin/sessions/2/records').text
+    assert client.get('/api/v1/admin/sessions/2/attendance',headers=admin).json()[0]['status']=='excused'
+    assert 'excused' in client.get('/admin/sessions/2/export.csv').text
+    assert any(r['status']=='excused' for r in client.get('/api/v1/student/overview',headers=student).json()['records'])
+    assert client.post(f'/admin/sessions/2/records/{second}',data={'csrf_token':token,'status':'present','reason':'test'},headers=student).status_code==403
+
+
+def test_expired_session_and_late_status(client, monkeypatch):
+    from backend.main import now
+    from datetime import datetime,timezone,timedelta
+    monkeypatch.setattr('backend.main.enroll',lambda images:b'SFACE1:mock')
+    monkeypatch.setattr('backend.main.verify',lambda image,model:True)
+    client.post('/api/v1/auth/register',json=DATA)
+    student=bearer(auth(client));admin=bearer(auth(client,'ADMIN'))
+    files=[('images',('face.jpg',b'x'+bytes([i]),'image/jpeg')) for i in range(3)]
+    client.post('/api/v1/student/enrollment',files=files,headers=student)
+    sid=client.post('/api/v1/admin/sessions',json={'title':'Timed','duration':20,'late_minutes':5},headers=admin).json()['id']
+    future=datetime.now(timezone.utc)+timedelta(minutes=10)
+    monkeypatch.setattr('backend.main.now',lambda:future.isoformat())
+    def mark(): return client.post('/api/v1/student/attendance',files={'image':('face.jpg',b'face','image/jpeg')},data={'session_id':sid},headers=student)
+    assert mark().status_code==200
+    assert client.get(f'/api/v1/admin/sessions/{sid}/attendance',headers=admin).json()[0]['status']=='late'
+    monkeypatch.setattr('backend.main.now',lambda:(future+timedelta(minutes=20)).isoformat())
+    assert mark().status_code==409
+    assert client.get('/api/v1/student/overview',headers=student).json()['available']==[]
+
+
+def test_class_subject_management(client):
+    uid=client.post('/api/v1/auth/register',json=DATA).json()['id']
+    client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']})
+    token=csrf(client)
+    def post(path,**fields): return client.post(path,data={'csrf_token':token,**fields},follow_redirects=False)
+    def message(path, expected, **fields):
+        response=post(path,**fields)
+        assert response.status_code==303
+        assert expected in client.get(response.headers['location']).text
+    assert post('/admin/classes',name='Batch A').status_code==303
+    message('/admin/classes','A class with this name already exists.',name='Batch A')
+    assert post('/admin/classes/1/subjects',name='Python').status_code==303
+    message('/admin/classes/1/subjects','A subject with this name already exists',name='Python')
+    message('/admin/classes/1/edit','Class updated.',name='CSE A')
+    message('/admin/classes/1/subjects/1/edit','Subject updated.',name='ML')
+    assert 'ML (CSE A)' in client.get('/admin').text
+    assert post('/admin/classes/1/members',user_id=uid,action='add').status_code==303
+    assert post('/admin/sessions',title='Lecture',subject_id=1).status_code==303
+    message('/admin/classes/1/subjects/1/delete','Cannot delete this subject')
+    message('/admin/classes/1/delete','Cannot delete this class')
+    assert client.get('/admin/sessions/1/records').status_code==200
+    assert post('/admin/classes',name='Unused').status_code==303
+    assert post('/admin/classes/2/subjects',name='Unused subject').status_code==303
+    assert post('/admin/classes/2/members',user_id=uid,action='add').status_code==303
+    message('/admin/classes/2/subjects/2/delete','Subject deleted.')
+    assert post('/admin/classes/2/subjects',name='Another subject').status_code==303
+    message('/admin/classes/2/delete','Class deleted.')
+    assert 'Unused' not in client.get('/admin/classes').text
+    assert client.get('/api/v1/me',headers=bearer(auth(client))).status_code==200
+    assert client.post('/admin/classes/1/delete',data={'csrf_token':token},headers=bearer(auth(client))).status_code==403
+    assert client.post('/admin/classes/1/delete',data={}).status_code==403
