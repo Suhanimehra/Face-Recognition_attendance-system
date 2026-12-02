@@ -1,6 +1,7 @@
 'use strict';
 const main = document.querySelector('main');
 const camera = document.querySelector('#camera');
+const faceGuide = document.querySelector('.face-guide');
 const status = document.querySelector('#status');
 const start = document.querySelector('#start');
 const capture = document.querySelector('#capture');
@@ -21,7 +22,7 @@ function stop() {
   pause.disabled = true;
   start.disabled = !enroll && !main.dataset.session;
 }
-function schedule(delay = 1500) {
+function schedule(delay = 700) {
   clearTimeout(timer);
   if (stream) timer = setTimeout(tick, delay);
 }
@@ -47,7 +48,7 @@ start.addEventListener('click', async () => {
     if (run !== generation) return;
     capture.disabled = false;
     pause.disabled = false;
-    status.textContent = 'Center your face and hold still. Capture starts automatically.';
+    status.textContent = 'Keep your entire face inside the oval and hold still. Capture starts automatically.';
     schedule();
   } catch { stop(); status.textContent = 'Camera unavailable. Use localhost or HTTPS and allow permission.'; } finally { starting = false; }
 });
@@ -79,20 +80,17 @@ async function tick() {
   busy = true;
   capture.disabled = true;
   const run = generation;
-  let delay = 2200;
+  let delay = 1000;
   try {
     if (!camera.videoWidth) throw Error('Camera not ready.');
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.min(camera.videoWidth,1280);
-    canvas.height = Math.round(canvas.width * camera.videoHeight / camera.videoWidth);
-    canvas.getContext('2d').drawImage(camera,0,0,canvas.width,canvas.height);
-    const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',0.9));
+    const canvas = captureFaceRegion(camera, faceGuide);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',0.85));
     if (!blob || blob.size > 512000) throw Error('Image too large or capture failed.');
     if (run !== generation) return;
     attempts++;
     const form = new FormData();
     form.append('image',blob,'face.jpg');
-    status.textContent = 'Checking face quality…';
+    status.textContent = enroll ? 'Checking sample quality…' : 'Verifying your face…';
     if (enroll) {
       await send('/capture/sample',form);
       if (run !== generation) return;
@@ -112,15 +110,15 @@ async function tick() {
     stop();
     start.disabled = true;
     status.textContent = result.created ? 'Attendance recorded.' : 'Already marked for this session.';
-    await records();
-    await refreshSessions();
+    await Promise.allSettled([records(), refreshSessions()]);
   } catch (error) {
     if (run !== generation) return;
     status.textContent = error.message;
     if ([401,403,409,429].includes(error.code) || attempts >= 8) {
       stop();
       status.textContent += ' Enable the camera to retry when ready.';
-    } else if (error.code === 503) delay = 5000;
+    } else if (error.code === 503) delay = 2500;
+    else if (error.code === 422) { delay = 2000; }
   } finally {
     busy = false;
     if (stream) {

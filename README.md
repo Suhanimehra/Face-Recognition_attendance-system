@@ -53,7 +53,6 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `DATABASE_URL` | PostgreSQL connection string or `sqlite:///./local.db` for development |
 | `BIOMETRIC_KEY` | Persistent Fernet encryption key |
 | `COOKIE_SECURE` | `0` for local HTTP; `1` for HTTPS deployment |
-| `FACE_BLUR_THRESHOLD` | Provisional webcam quality threshold, default 20 |
 | `SFACE_THRESHOLD` | Provisional cosine similarity threshold, default 0.5 |
 | `FACE_MODEL_DIR` | Optional model directory override |
 
@@ -77,7 +76,7 @@ Students can update their name and change their password while signed in. Enroll
 
 ## Computer vision
 
-The CPU inference pipeline uses YuNet detection and landmarks, validates framing, lighting and blur, aligns the face, extracts a normalized 128-dimensional SFace embedding, and compares cosine similarity with the encrypted enrollment centroid. Enrollment requires three consistent images. The application does not persist captured images. Inference concurrency is bounded; thresholds need calibration. No reliable liveness or presentation-attack detection is implemented.
+The CPU inference pipeline uses YuNet detection and landmarks, validates framing and lighting (no mandatory blur rejection), aligns the face, extracts a normalized 128-dimensional SFace embedding, and compares cosine similarity with the encrypted enrollment centroid. Enrollment requires three consistent images. The browser sends only the oval face-guide region, masking pixels outside the oval before upload. The application does not persist captured images. Inference concurrency is bounded; thresholds need calibration. No reliable liveness or presentation-attack detection is implemented.
 
 Download the two official OpenCV Zoo ONNX models with `python scripts/fetch_models.py`. They are excluded from Git. The downloader checks file sizes and ONNX parsing, but upstream URLs are not cryptographically pinned.
 
@@ -106,7 +105,7 @@ Swagger: `/docs`; database health: `/health`; schema, model and encryption readi
 
 1. Push and merge the tested branch. Back up the database.
 2. Create a Docker web service from the repository, or use the included `render.yaml` Blueprint.
-3. Configure `DATABASE_URL`, `SECRET_KEY`, `BIOMETRIC_KEY`, `COOKIE_SECURE=1`, `FACE_BLUR_THRESHOLD=20` and `SFACE_THRESHOLD=0.5`. Retain the original biometric key for an existing database.
+3. Configure `DATABASE_URL`, `SECRET_KEY`, `BIOMETRIC_KEY`, `COOKIE_SECURE=1` and `SFACE_THRESHOLD=0.5`. Retain the original biometric key for an existing database.
 4. Docker provisions model files during build and grants the non-root app user read access. Startup runs `alembic upgrade head` and launches a single Uvicorn worker on Render's `PORT`.
 5. Set the health check path to `/ready`. Verify `/health` and `/ready` return HTTP 200, then test the HTTPS camera and account workflows with consenting demo participants.
 

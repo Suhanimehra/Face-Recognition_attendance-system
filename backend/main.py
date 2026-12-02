@@ -4,6 +4,8 @@ import logging
 import hmac
 import os
 import secrets
+from time import perf_counter
+from pydantic import ValidationError
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -103,13 +105,19 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not allowed(user): raise HTTPException(403, 'Account disabled')
         return user
     def register_account(session, data):
-        if not data.consent or '@' not in data.email or data.branch not in ('CSE','ECE','ME','CE') or data.year not in ('1','2','3','4') or not data.name.strip() or not data.enrollment.strip():
-            raise HTTPException(400, 'Invalid registration or missing consent')
+        if not data.consent: raise HTTPException(400, 'Please accept the biometric consent before registering.')
+        if not data.name.strip(): raise HTTPException(400, 'Enter your full name.')
+        if not data.enrollment.strip(): raise HTTPException(400, 'Enter your enrollment number.')
+        email = data.email.strip()
+        if email.count('@') != 1 or not all(email.split('@')) or any(c.isspace() for c in email):
+            raise HTTPException(400, 'Enter a valid email address.')
+        if data.branch not in ('CSE','ECE','ME','CE') or data.year not in ('1','2','3','4'):
+            raise HTTPException(400, 'Select a valid branch and academic year.')
         user = User(name=data.name.strip(), enrollment=data.enrollment.strip().upper(), email=data.email.strip().lower(), branch=data.branch, year=data.year, password_hash=password_hash(data.password), consent_at=now(), role='student')
         session.add(user)
         try: session.commit()
         except IntegrityError:
-            session.rollback(); raise HTTPException(409, 'Account already exists')
+            session.rollback(); raise HTTPException(409, 'An account with these details already exists. Sign in or contact the administrator.')
         return user
     def profile(user):
         return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':is_current(user.model),'active':user.active}
@@ -164,13 +172,23 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def register(request: Request): return page(request,'register.html')
     @app.post('/register', dependencies=[Depends(csrf)])
     async def register_form(request: Request, session=Depends(db)):
+        form = dict(await request.form()); form['consent'] = form.get('consent') == 'yes'
+        # Preserve non-secret fields only in the rendered response, not cookies or logs.
+        values = {k: str(form.get(k, ''))[:200] for k in ('name','enrollment','email','branch','year')}
         try:
-            form = dict(await request.form()); form['consent'] = form.get('consent') == 'yes'
             data = Registration(**form)
             user = await run_in_threadpool(register_account, session, data)
-        except (ValueError, HTTPException):
-            request.session['message'] = 'Registration failed. Check fields, consent and account details.'
-            return redirect('/register')
+        except ValidationError as exc:
+            fields = {str(e['loc'][0]) for e in exc.errors() if e['loc']}
+            message = ('Password must contain 12–128 characters.' if 'password' in fields else
+                       'Check the required fields: ' + ', '.join(sorted(fields)) + '.')
+            response = page(request, 'register.html', values=values, registration_error=message)
+            response.status_code = 400
+            return response
+        except HTTPException as exc:
+            response = page(request, 'register.html', values=values, registration_error=str(exc.detail))
+            response.status_code = exc.status_code
+            return response
         request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version; request.session['role'] = user.role
         return redirect('/capture')
     @app.post('/verify_user', dependencies=[Depends(csrf)])
@@ -245,10 +263,13 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     async def mark_attendance(request: Request,user=Depends(student),session=Depends(db)):
         if not is_current(user.model): raise HTTPException(409,'Enroll first')
         form = await request.form(); image=form.get('image'); model=user.model
+        started = perf_counter()
         try:
-            if not hasattr(image,'read') or not await run_in_threadpool(verify,await image.read(512001),model): raise HTTPException(422,'Verification failed')
+            if not hasattr(image,'read') or not await run_in_threadpool(verify,await image.read(512001),model): raise HTTPException(422,'Face did not match your enrollment. Center your face and retry.')
         except VisionBusy as exc: raise HTTPException(503,str(exc))
         except VisionError as exc: raise HTTPException(400,str(exc))
+        finally:
+            logging.getLogger('uvicorn.error').info('Attendance vision elapsed_ms=%.1f', (perf_counter()-started)*1000)
         expected = form.get('session_id')
         query = active_sessions(session,user.id,now())
         if expected is not None:
