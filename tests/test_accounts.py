@@ -104,30 +104,12 @@ def test_operator_admin_recovery(setup):
     assert c.post('/api/v1/auth/login',json={'enrollment':'ADMIN','password':new}).status_code==200
 
 
-def test_self_service_recovery(setup):
-    import re
+def test_public_recovery_removed(setup):
     c, engine = setup
-    uid = c.post('/api/v1/auth/register', json=DATA).json()['id']
-    tokens = auth(c)
+    assert 'Forgot password?' not in c.get('/login').text
+    assert c.get('/forgot-password').status_code == 404
+    assert c.post('/forgot-password', data={'enrollment': DATA['enrollment']}).status_code == 404
+    c.post('/api/v1/auth/register', json=DATA)
     c.post('/verify_user', data={'csrf_token':csrf(c),'enrollment':DATA['enrollment'],'password':DATA['password']})
-    token = csrf(c)
-    assert c.post('/profile/recovery-code', data={'csrf_token':token,'current_password':'wrong-password'}, follow_redirects=False).status_code == 303
-    response = c.post('/profile/recovery-code', data={'csrf_token':token,'current_password':DATA['password']})
-    code = re.search(r'id="recovery-code">([^<]+)', response.text).group(1)
-    from backend.security import digest
-    with Session(engine) as s:
-        assert s.get(User,uid).recovery_digest == digest(code)
-    c.post('/logout', data={'csrf_token':csrf(c)})
-    assert c.get('/forgot-password').status_code == 200
-    payload = {'csrf_token':csrf(c),'enrollment':DATA['enrollment'],'recovery_code':code,'password':'replacement-password-123','confirm':'replacement-password-123'}
-    assert c.post('/forgot-password',data={**payload,'csrf_token':'bad'}).status_code == 403
-    assert c.post('/forgot-password',data={**payload,'recovery_code':'x'*32},follow_redirects=False).headers['location'] == '/forgot-password'
-    assert c.post('/forgot-password',data=payload,follow_redirects=False).headers['location'] == '/login'
-    assert c.get('/api/v1/me',headers=bearer(tokens)).status_code == 401
-    assert c.post('/api/v1/auth/refresh',json={'refresh_token':tokens['refresh_token']}).status_code == 401
-    assert c.post('/api/v1/auth/login',json={'enrollment':DATA['enrollment'],'password':payload['password']}).status_code == 200
-    with Session(engine) as s:
-        assert s.get(User,uid).recovery_digest is None
-    # Use a fresh CSRF token and verify that the consumed code cannot reset again.
-    payload['csrf_token'] = csrf(c)
-    assert c.post('/forgot-password',data=payload,follow_redirects=False).headers['location'] == '/forgot-password'
+    assert 'Generate recovery code' not in c.get('/profile').text
+    assert c.post('/profile/recovery-code', data={'csrf_token':csrf(c)}).status_code == 404

@@ -83,7 +83,7 @@ Administrators can open **Manage classes and subjects**, create a class, add sub
 
 ## P6: Account lifecycle
 
-Back up the database, then run `python -m alembic upgrade head` (revision 0005).
+Back up the database, then run `python -m alembic upgrade head` (revision 0006).
 Registration is immediate; no email delivery or approval is required. Existing
 accounts retain their active/disabled status, passwords, biometric models and
 attendance. Previously pending but active accounts can now sign in.
@@ -91,11 +91,8 @@ attendance. Previously pending but active accounts can now sign in.
 Visit `/admin/students` for search, pagination, editing name/branch/year,
 activation, facial enrollment reset, password reset, attendance and audit events.
 Enrollment numbers and email addresses are read-only. `/profile` supports name
-and password changes. Students can generate a one-time recovery code in My profile
-after confirming their current password. Save it privately: only its digest is
-stored. Forgot password on the sign-in page accepts enrollment, code and a new
-password. Successful reset consumes the code and revokes all existing credentials.
-Generate a replacement code after signing in. For students without a saved code, an administrator must
+and password changes. There is no public password recovery page. If a student
+forgets their password, an administrator must
 verify the student's identity, confirm their own password, and set a matching
 12–128 character replacement password. Communicate it privately and ask the
 student to change it immediately. Password resets revoke existing browser and

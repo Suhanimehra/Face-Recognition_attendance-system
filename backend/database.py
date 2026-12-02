@@ -21,7 +21,6 @@ class User(Base):
     model: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     active: Mapped[bool] = mapped_column(default=True, server_default="true")
     auth_version: Mapped[int] = mapped_column(default=0, server_default="0")
-    recovery_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 class AttendanceSession(Base):
     __tablename__ = 'attendance_sessions'

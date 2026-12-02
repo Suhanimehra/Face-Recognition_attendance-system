@@ -22,9 +22,14 @@ def test_upgrade_preserves_legacy_attendance(tmp_path, monkeypatch):
     with engine.begin() as conn:
         conn.execute(text('UPDATE accounts SET approved=false,email_verified=false WHERE id=1'))
         conn.execute(text("INSERT INTO account_tokens (digest,user_id,purpose,expires) VALUES ('old',1,'verify',2000000000)"))
+    command.upgrade(cfg,'0005')
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE accounts SET recovery_digest='old-code' WHERE id=1"))
     command.upgrade(cfg,'head')
     with engine.connect() as conn:
-        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one()=='0005'
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one()=='0006'
+        from sqlalchemy import inspect
+        assert 'recovery_digest' not in {column['name'] for column in inspect(conn).get_columns('accounts')}
         assert conn.execute(text('SELECT count(*) FROM attendance_records')).scalar_one()==1
         assert conn.execute(text('SELECT count(*) FROM accounts')).scalar_one()==1
         row=conn.execute(text('SELECT model, active, auth_version FROM accounts WHERE id=1')).one()
