@@ -14,14 +14,14 @@ from fastapi.security import HTTPBearer
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, text, delete, or_, func
+from sqlalchemy import select, text, delete, or_, func, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from .database import Base, User, AttendanceSession, Attendance, make_engine
-from .accounts import AccountService, allowed, revoke, audit
+from .accounts import allowed, revoke, audit
 from .database import AccountAudit
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken, ClassGroup, Subject, ClassMember, SessionMember, AttendanceAudit
@@ -72,7 +72,6 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             Base.metadata.create_all(engine)
         yield
         engine.dispose()
-    accounts = AccountService()
     limiter = RateLimiter()
     logger = logging.getLogger('presence')
     if secure:
@@ -127,21 +126,19 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         user = session.scalar(select(User).where(User.enrollment == enrollment.strip().upper()).with_for_update())
         if not user or not valid_password(user.password_hash, password):
             raise HTTPException(401, 'Invalid credentials')
-        if not allowed(user): raise HTTPException(403, 'Account awaiting verification or approval, or disabled')
+        if not allowed(user): raise HTTPException(403, 'Account disabled')
         return user
     def register_account(session, data):
         if not data.consent or '@' not in data.email or data.branch not in ('CSE','ECE','ME','CE') or data.year not in ('1','2','3','4') or not data.name.strip() or not data.enrollment.strip():
             raise HTTPException(400, 'Invalid registration or missing consent')
-        user = User(name=data.name.strip(), enrollment=data.enrollment.strip().upper(), email=data.email.strip().lower(), branch=data.branch, year=data.year, password_hash=password_hash(data.password), consent_at=now(), role='student', approved=not accounts.require_approval, email_verified=not accounts.require_email)
+        user = User(name=data.name.strip(), enrollment=data.enrollment.strip().upper(), email=data.email.strip().lower(), branch=data.branch, year=data.year, password_hash=password_hash(data.password), consent_at=now(), role='student')
         session.add(user)
         try: session.commit()
         except IntegrityError:
             session.rollback(); raise HTTPException(409, 'Account already exists')
-        if accounts.require_email:
-            accounts.send(session, user, 'verify')
         return user
     def profile(user):
-        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':is_current(user.model),'active':user.active,'approved':user.approved,'email_verified':user.email_verified}
+        return {'id':user.id,'name':user.name,'enrollment':user.enrollment,'role':user.role,'enrolled':is_current(user.model),'active':user.active}
     @app.middleware('http')
     async def headers(request, call_next):
         # Reject oversized bodies before multipart parsing, including chunked requests.
@@ -151,9 +148,15 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             try:
                 if int(length) < 0 or int(length) > 2*1024*1024: return JSONResponse({'error':'Payload too large'},413)
             except ValueError: return JSONResponse({'error':'Invalid Content-Length'},400)
-        limits = {'/forgot-password': 5, '/reset-password': 10, '/verify-email': 10, '/resend-verification': 5, '/profile/password': 5, '/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
+        limits = {'/forgot-password': 5, '/profile/recovery-code': 5, '/profile/password': 5, '/verify_user': 10, '/api/v1/auth/login': 10, '/register': 10, '/api/v1/auth/register': 10, '/api/v1/auth/refresh': 30, '/save_image': 15, '/mark_attendance': 30, '/api/v1/student/enrollment': 15, '/api/v1/student/attendance': 30}
         limit = limits.get(request.url.path)
-        if request.method == 'POST' and limit and not limiter.allow((request.client.host if request.client else 'unknown', request.url.path), limit):
+        rate_path = request.url.path
+        if rate_path.startswith('/admin/students/'):
+            rate_path = '/admin/students/:id'
+            limit = 20
+        if request.method == 'POST' and limit and not limiter.allow((request.client.host if request.client else 'unknown', rate_path), limit):
+            if rate_path in ('/forgot-password', '/profile/recovery-code'):
+                return HTMLResponse('<p>Too many attempts. Please try again in one minute.</p><a href="/login">Return to sign in</a>', 429, headers={'Retry-After':'60','Cache-Control':'no-store'})
             return JSONResponse({'error':'Too many requests; try again shortly'}, 429, headers={'Retry-After':'60','Cache-Control':'no-store'})
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
@@ -193,6 +196,44 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def front(request: Request): return page(request,'front.html')
     @app.get('/login', response_class=HTMLResponse)
     def login_page(request: Request): return page(request,'login.html')
+    @app.get('/forgot-password', response_class=HTMLResponse)
+    def forgot_password(request: Request):
+        return page(request, 'forgot_password.html')
+
+    @app.post('/forgot-password', dependencies=[Depends(csrf)])
+    async def reset_student_password(request: Request, session=Depends(db)):
+        form = await request.form()
+        enrollment = str(form.get('enrollment', '')).strip().upper()
+        code = str(form.get('recovery_code', '')).strip()
+        new = str(form.get('password', ''))
+        def fail(message):
+            request.session['message'] = message
+            return redirect('/forgot-password')
+        if not 12 <= len(new) <= 128 or new != form.get('confirm'):
+            return fail('Passwords must match and contain 12–128 characters.')
+        if not 1 <= len(enrollment) <= 200 or not 20 <= len(code) <= 128:
+            return fail('Invalid enrollment or recovery code.')
+        user = session.scalar(select(User).where(User.enrollment == enrollment,
+            User.role == 'student', User.active.is_(True)))
+        if not user or not user.recovery_digest or not hmac.compare_digest(user.recovery_digest, digest(code)):
+            return fail('Invalid enrollment or recovery code.')
+        new_hash = await run_in_threadpool(password_hash, new)
+        # Atomic compare-and-swap consumes the code only once, even on concurrent requests.
+        result = session.execute(update(User).where(User.id == user.id,
+            User.role == 'student', User.active.is_(True),
+            User.recovery_digest == digest(code), User.auth_version == user.auth_version)
+            .values(password_hash=new_hash, recovery_digest=None,
+                    auth_version=User.auth_version + 1).execution_options(synchronize_session=False))
+        if result.rowcount != 1:
+            session.rollback()
+            return fail('Invalid enrollment or recovery code.')
+        session.execute(delete(RefreshToken).where(RefreshToken.user_id == user.id))
+        audit(session, user, user, 'recovery_password_reset')
+        session.commit()
+        request.session.clear()
+        request.session['message'] = 'Password reset. Sign in and generate a new recovery code from My profile.'
+        return redirect('/login')
+
     @app.get('/register', response_class=HTMLResponse)
     def register(request: Request): return page(request,'register.html')
     @app.post('/register', dependencies=[Depends(csrf)])
@@ -204,9 +245,6 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except (ValueError, HTTPException):
             request.session['message'] = 'Registration failed. Check fields, consent and account details.'
             return redirect('/register')
-        if not allowed(user):
-            request.session['message'] = 'Account created. Complete email verification and wait for approval if required.'
-            return redirect('/login')
         request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version
         return redirect('/capture')
     @app.post('/verify_user', dependencies=[Depends(csrf)])
@@ -238,7 +276,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             model = await run_in_threadpool(enroll,[await f.read(512001) for f in files])
         except VisionError as exc: raise HTTPException(400,str(exc))
         from sqlalchemy import update
-        result = session.execute(update(User).where(User.id==user.id,User.model == user.model,User.auth_version==user.auth_version,User.active.is_(True),User.approved.is_(True),User.email_verified.is_(True)).values(model=model))
+        result = session.execute(update(User).where(User.id==user.id,User.model == user.model,User.auth_version==user.auth_version,User.active.is_(True)).values(model=model))
         session.commit()
         if not result.rowcount: raise HTTPException(409,'Already enrolled')
         return {'ok':True}
@@ -311,7 +349,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not title or len(title)>200 or not 1<=duration<=480 or not 0<=late_minutes<=duration: raise HTTPException(400,'Invalid session settings')
         subject=session.get(Subject,subject_id) if subject_id is not None else None
         if subject_id is not None and subject is None: raise HTTPException(404,'Subject not found')
-        query=select(User.id).where(User.role=='student', User.active.is_(True), User.approved.is_(True), User.email_verified.is_(True))
+        query=select(User.id).where(User.role=='student', User.active.is_(True))
         if subject: query=query.join(ClassMember,ClassMember.user_id==User.id).where(ClassMember.class_id==subject.class_id)
         ids=session.scalars(query).all()
         if subject and not ids: raise HTTPException(400,'Assign students to the class first')
@@ -479,44 +517,27 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         active = available[0] if available else None
         records=get_attendance(user,session)
         return {'active': session_info(active) if active else None, 'available':[session_info(r) for r in available], 'records': [{'session_id':r['session_id'],'title':r['Session'],'marked_at':r['Time'] or None,'status':r['Status']} for r in records]}
-    @app.get('/forgot-password')
-    def forgot_page(request: Request): return page(request,'account_form.html',mode='forgot')
-    @app.get('/resend-verification')
-    def resend_page(request: Request): return page(request,'account_form.html',mode='resend')
-    @app.post('/forgot-password',dependencies=[Depends(csrf)])
-    @app.post('/resend-verification',dependencies=[Depends(csrf)])
-    async def request_email(request:Request,session=Depends(db)):
-        form=await request.form(); email=str(form.get('email','')).strip().lower()
-        target=session.scalar(select(User).where(User.email==email)) if len(email)<=200 else None
-        purpose='reset' if request.url.path=='/forgot-password' else 'verify'
-        if target and target.active:
-            await run_in_threadpool(accounts.send,session,target,purpose)
-        request.session['message']='If eligible and email delivery is configured, an email will be sent.'
-        return redirect('/login')
-    @app.get('/reset-password')
-    @app.get('/verify-email')
-    def token_page(request:Request):
-        return page(request,'account_form.html',mode='reset' if request.url.path=='/reset-password' else 'verify',token='')
-    @app.post('/reset-password',dependencies=[Depends(csrf)])
-    @app.post('/verify-email',dependencies=[Depends(csrf)])
-    async def consume_email(request:Request,session=Depends(db)):
-        form=await request.form(); purpose='reset' if request.url.path=='/reset-password' else 'verify'
-        password=str(form.get('password',''))
-        if purpose=='reset' and (not 12<=len(password)<=128 or password!=form.get('confirm')):
-            return page(request,'account_form.html',mode='reset',token=str(form.get('token','')),error='Passwords must match and contain 12–128 characters.')
-        target=accounts.consume(session,str(form.get('token','')),purpose)
-        if not target:
-            request.session['message']='Invalid or expired link. Request a new one.'; return redirect('/login')
-        if purpose=='reset':
-            target.password_hash=await run_in_threadpool(password_hash,password)
-            revoke(session,target)
-        else: target.email_verified=True
-        audit(session,target,target,'password_reset' if purpose=='reset' else 'email_verified')
-        session.commit(); request.session.clear(); request.session['message']='Password updated.' if purpose=='reset' else 'Email verified. Sign in when approved.'
-        return redirect('/login')
     @app.get('/profile')
     def my_profile(request:Request,user=Depends(current)):
         return page(request,'profile.html',username=user.name,account=user)
+    @app.post('/profile/recovery-code', dependencies=[Depends(csrf)])
+    async def generate_recovery_code(request: Request, user=Depends(student), session=Depends(db)):
+        form = await request.form()
+        if not await run_in_threadpool(valid_password, user.password_hash, str(form.get('current_password', ''))):
+            request.session['message'] = 'Incorrect current password.'
+            return redirect('/profile')
+        code = secrets.token_urlsafe(24)
+        result = session.execute(update(User).where(User.id == user.id,
+            User.role == 'student', User.active.is_(True), User.auth_version == user.auth_version)
+            .values(recovery_digest=digest(code)).execution_options(synchronize_session=False))
+        if result.rowcount != 1:
+            session.rollback()
+            request.session.clear()
+            return redirect('/login')
+        audit(session, user, user, 'recovery_code_generated')
+        session.commit()
+        return page(request, 'recovery_code.html', username=user.name, code=code)
+
     @app.post('/profile',dependencies=[Depends(csrf)])
     async def edit_profile(request:Request,user=Depends(current),session=Depends(db)):
         form=await request.form(); name=str(form.get('name','')).strip()
@@ -531,7 +552,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not allowed(user) or user.auth_version!=previous_version: raise HTTPException(401,'Sign in again')
         if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('current_password',''))) or not 12<=len(new)<=128 or new!=form.get('confirm'):
             request.session['message']='Check current password and matching new passwords (12–128 characters).'; return redirect('/profile')
-        user.password_hash=await run_in_threadpool(password_hash,new); revoke(session,user); audit(session,user,user,'password_changed'); session.commit()
+        user.password_hash=await run_in_threadpool(password_hash,new); user.recovery_digest=None; revoke(session,user); audit(session,user,user,'password_changed'); session.commit()
         request.session.clear(); request.session['message']='Password changed. Sign in again.'; return redirect('/login')
     @app.get('/admin/students')
     def student_directory(request:Request,q:str='',offset:int=0,user=Depends(admin),session=Depends(db)):
@@ -555,13 +576,21 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             if not 1<=len(name)<=200 or branch not in ('CSE','ECE','ME','CE') or year not in ('1','2','3','4'):
                 request.session['message']='Invalid student details.'; return redirect(f'/admin/students/{uid}')
             target.name=name; target.branch=branch; target.year=year
-        elif action=='approve': target.approved=True
-        elif action=='reject': target.approved=False; revoke(session,target)
+        elif action=='reset_password':
+            new = str(form.get('password',''))
+            if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('admin_password',''))):
+                request.session['message']='Incorrect administrator password.'; return redirect(f'/admin/students/{uid}')
+            if not 12<=len(new)<=128 or new!=form.get('confirm'):
+                request.session['message']='Passwords must match and contain 12–128 characters.'; return redirect(f'/admin/students/{uid}')
+            target.password_hash=await run_in_threadpool(password_hash,new)
+            target.recovery_digest=None
+            revoke(session,target)
         elif action=='deactivate': target.active=False; revoke(session,target)
         elif action=='activate': target.active=True
         elif action=='reset_face': target.model=None; revoke(session,target)
         elif action=='revoke_sessions': revoke(session,target)
-        else: raise HTTPException(400,'Invalid action')
+        else:
+            request.session['message']='Invalid action.'; return redirect(f'/admin/students/{uid}')
         audit(session,target,user,action); session.commit(); request.session['message']='Student account updated.'
         return redirect(f'/admin/students/{uid}')
     return app

@@ -20,9 +20,8 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default='student')
     model: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     active: Mapped[bool] = mapped_column(default=True, server_default="true")
-    approved: Mapped[bool] = mapped_column(default=True, server_default="true")
-    email_verified: Mapped[bool] = mapped_column(default=True, server_default="true")
     auth_version: Mapped[int] = mapped_column(default=0, server_default="0")
+    recovery_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 class AttendanceSession(Base):
     __tablename__ = 'attendance_sessions'
@@ -101,13 +100,6 @@ def make_engine(url):
             connection.execute('PRAGMA foreign_keys=ON')
     return engine
 
-
-class AccountToken(Base):
-    __tablename__ = 'account_tokens'
-    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), index=True)
-    purpose: Mapped[str] = mapped_column(String(20))
-    expires: Mapped[int] = mapped_column()
 
 class AccountAudit(Base):
     __tablename__ = 'account_audit'
