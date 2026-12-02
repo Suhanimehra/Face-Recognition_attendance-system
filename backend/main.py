@@ -5,7 +5,7 @@ import hmac
 import os
 import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import jwt
@@ -22,7 +22,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from .database import Base, User, AttendanceSession, Attendance, make_engine
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
-from .database import RefreshToken
+from .database import RefreshToken, ClassGroup, Subject, ClassMember, SessionMember, AttendanceAudit
+from .attendance import active_sessions, roster_rows, effective_status
 from vision import enroll, verify, VisionError, is_current, check_ready
 from .limits import RateLimiter
 from dotenv import load_dotenv
@@ -48,6 +49,9 @@ class Refresh(BaseModel):
 
 class SessionCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+    subject_id: int | None = None
+    duration: int = Field(default=60, ge=1, le=480)
+    late_minutes: int = Field(default=10, ge=0, le=480)
 
 
 def create_app(database_url=None, secret=None, *, init_schema=False, secure=None):
@@ -161,6 +165,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         try:
             session.execute(text('SELECT 1'))
             session.execute(select(User.id).limit(1))
+            session.execute(select(AttendanceSession.roster_locked).limit(1))
+            session.execute(select(SessionMember.user_id).limit(1))
             check_ready()
         except (SQLAlchemyError, VisionError):
             logger.warning('Readiness check failed')
@@ -199,8 +205,9 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     @app.get('/attendance')
     def attendance(request: Request, user=Depends(student), session=Depends(db)):
         if not is_current(user.model): return redirect('/capture')
-        active = session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1))
-        return page(request,'attendance.html',username=user.name,active=active)
+        available = session.scalars(active_sessions(session,user.id,now())).all()
+        active = available[0] if available else None
+        return page(request,'attendance.html',username=user.name,active=active,available=available)
     @app.post('/save_image', dependencies=[Depends(csrf)])
     async def save_image(request: Request, user=Depends(student), session=Depends(db)):
         form = await request.form()
@@ -222,10 +229,18 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         try:
             if not hasattr(image,'read') or not await run_in_threadpool(verify,await image.read(512001),model): raise HTTPException(422,'Verification failed')
         except VisionError as exc: raise HTTPException(400,str(exc))
-        active=session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1).with_for_update())
-        if active is None: raise HTTPException(409,'No open attendance session')
         expected = form.get('session_id')
-        if expected is not None and str(active.id) != expected: raise HTTPException(409,'Active session changed; refresh and try again')
+        query = active_sessions(session,user.id,now())
+        if expected is not None:
+            try: selected = int(expected)
+            except (TypeError, ValueError): raise HTTPException(400,'Invalid session')
+            query = query.where(AttendanceSession.id == selected)
+        candidates = session.scalars(query.with_for_update().execution_options(populate_existing=True)).all()
+        if not candidates: raise HTTPException(409,'No eligible open attendance session')
+        if expected is None and len(candidates)>1: raise HTTPException(409,'Select an attendance session')
+        active = candidates[0]
+        member = session.get(SessionMember,(active.id,user.id))
+        if member and member.status: raise HTTPException(409,'Attendance has been manually resolved')
         refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
         if refreshed.model != model: raise HTTPException(409,'Enrollment changed')
         session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
@@ -234,7 +249,14 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         return {'ok':True,'created':created}
     @app.get('/get_attendance')
     def get_attendance(user=Depends(student),session=Depends(db)):
-        return [{'Name':user.name,'Time':r.marked_at,'Session':title} for r,title in session.execute(select(Attendance,AttendanceSession.title).join(AttendanceSession,Attendance.session_id==AttendanceSession.id).where(Attendance.user_id==user.id).order_by(Attendance.id.desc()))]
+        result=[]
+        query=select(AttendanceSession).where((AttendanceSession.id.in_(select(SessionMember.session_id).where(SessionMember.user_id==user.id))) | (AttendanceSession.id.in_(select(Attendance.session_id).where(Attendance.user_id==user.id)))).order_by(AttendanceSession.id.desc())
+        for row in session.scalars(query):
+            member=session.get(SessionMember,(row.id,user.id))
+            record=session.scalar(select(Attendance).where(Attendance.session_id==row.id,Attendance.user_id==user.id))
+            status=effective_status(member,record,row,now())
+            if status!='pending': result.append({'Name':user.name,'Time':record.marked_at if record else '', 'Session':row.title,'Status':status,'session_id':row.id})
+        return result
     @app.post('/delete_enrollment', dependencies=[Depends(csrf)])
     def delete_enrollment(user=Depends(student),session=Depends(db)):
         user.model=None; session.commit(); return redirect('/capture')
@@ -242,30 +264,83 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def admin_page(request: Request,user=Depends(admin),session=Depends(db)):
         sessions = session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all()
         students = session.scalars(select(User).where(User.role=='student').order_by(User.name)).all()
-        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name)
+        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name, subjects=session.scalars(select(Subject).order_by(Subject.name)).all(), timestamp=now(),open_count=sum(not r.closed_at and (not r.ends_at or r.ends_at>now()) for r in sessions))
     @app.get('/admin/sessions/{session_id}/records')
     def admin_session_records(request: Request,session_id:int,user=Depends(admin),session=Depends(db)):
         row=session.get(AttendanceSession,session_id)
         if not row: raise HTTPException(404,'Session not found')
-        records=session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id).order_by(Attendance.marked_at.desc())).all()
-        return page(request,'records.html',attendance_session=row,records=records,username=user.name)
+        records=roster_rows(session,row,now())
+        audit=session.scalars(select(AttendanceAudit).where(AttendanceAudit.session_id==row.id).order_by(AttendanceAudit.id.desc())).all()
+        return page(request,'records.html',attendance_session=row,records=records,audit=audit,username=user.name)
     @app.get('/admin/sessions/{session_id}/export.csv')
     def export_csv(session_id:int,user=Depends(admin),session=Depends(db)):
         if not session.get(AttendanceSession,session_id):
             raise HTTPException(404,'Session not found')
-        rows=session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id).order_by(Attendance.marked_at))
+        rows=roster_rows(session,session.get(AttendanceSession,session_id),now())
         def safe(value):
             value=str(value)
             return "'"+value if value.lstrip().startswith(('=', '+', '-', '@')) or value.startswith(('\t','\r','\n')) else value
         output=io.StringIO()
         writer=csv.writer(output)
-        writer.writerow(['Student','Enrollment','Marked at (UTC)'])
-        writer.writerows([safe(v) for v in row] for row in rows)
+        writer.writerow(['Student','Enrollment','Marked at (UTC)','Status'])
+        writer.writerows([safe(u.name),safe(u.enrollment),safe(r.marked_at if r else ''),status] for u,r,status in rows)
         return Response(output.getvalue(), media_type='text/csv', headers={'Content-Disposition':f'attachment; filename=attendance-{session_id}.csv'})
-    def open_session(session,title):
+    def open_session(session,title,subject_id=None,duration=60,late_minutes=10):
         title=title.strip()
-        if not title or len(title)>200: raise HTTPException(400,'Invalid title')
-        row=AttendanceSession(title=title,opened_at=now()); session.add(row); session.commit(); return row
+        if not title or len(title)>200 or not 1<=duration<=480 or not 0<=late_minutes<=duration: raise HTTPException(400,'Invalid session settings')
+        subject=session.get(Subject,subject_id) if subject_id is not None else None
+        if subject_id is not None and subject is None: raise HTTPException(404,'Subject not found')
+        query=select(User.id).where(User.role=='student')
+        if subject: query=query.join(ClassMember,ClassMember.user_id==User.id).where(ClassMember.class_id==subject.class_id)
+        ids=session.scalars(query).all()
+        if subject and not ids: raise HTTPException(400,'Assign students to the class first')
+        start=datetime.now(timezone.utc)
+        row=AttendanceSession(title=title,opened_at=start.isoformat(),subject_id=subject_id,ends_at=(start+timedelta(minutes=duration)).isoformat(),late_at=(start+timedelta(minutes=late_minutes)).isoformat(),roster_locked=True)
+        session.add(row); session.flush()
+        session.add_all(SessionMember(session_id=row.id,user_id=uid) for uid in ids)
+        session.commit(); return row
+    @app.get('/admin/classes')
+    def classes(request:Request,user=Depends(admin),session=Depends(db)):
+        return page(request,'classes.html',username=user.name,groups=session.scalars(select(ClassGroup).order_by(ClassGroup.name)).all(),subjects=session.scalars(select(Subject)).all(),members={(m.class_id,m.user_id) for m in session.scalars(select(ClassMember))},students=session.scalars(select(User).where(User.role=='student').order_by(User.name)).all())
+    def clean_name(value):
+        value=str(value).strip()
+        if not value or len(value)>200: raise HTTPException(400,'Invalid name')
+        return value
+    def commit_unique(session):
+        try: session.commit()
+        except IntegrityError: session.rollback(); raise HTTPException(409,'Already exists')
+    @app.post('/admin/classes',dependencies=[Depends(csrf)])
+    async def add_class(request:Request,user=Depends(admin),session=Depends(db)):
+        session.add(ClassGroup(name=clean_name((await request.form()).get('name','')))); commit_unique(session); return redirect('/admin/classes')
+    @app.post('/admin/classes/{class_id}/subjects',dependencies=[Depends(csrf)])
+    async def add_subject(class_id:int,request:Request,user=Depends(admin),session=Depends(db)):
+        if not session.get(ClassGroup,class_id): raise HTTPException(404,'Class not found')
+        session.add(Subject(class_id=class_id,name=clean_name((await request.form()).get('name','')))); commit_unique(session); return redirect('/admin/classes')
+    @app.post('/admin/classes/{class_id}/members',dependencies=[Depends(csrf)])
+    async def set_member(class_id:int,request:Request,user=Depends(admin),session=Depends(db)):
+        form=await request.form()
+        try: uid=int(form.get('user_id',''))
+        except (ValueError,TypeError): raise HTTPException(400,'Invalid student')
+        target=session.get(User,uid)
+        if not session.get(ClassGroup,class_id) or not target or target.role!='student': raise HTTPException(404,'Class or student not found')
+        member=session.get(ClassMember,(class_id,uid))
+        action=form.get('action')
+        if action=='add' and not member: session.add(ClassMember(class_id=class_id,user_id=uid))
+        elif action=='remove' and member: session.delete(member)
+        elif action not in ('add','remove'): raise HTTPException(400,'Invalid action')
+        commit_unique(session); return redirect('/admin/classes')
+    @app.post('/admin/sessions/{session_id}/records/{student_id}',dependencies=[Depends(csrf)])
+    async def correct_record(session_id:int,student_id:int,request:Request,user=Depends(admin),session=Depends(db)):
+        row=session.get(AttendanceSession,session_id,with_for_update=True)
+        member=session.get(SessionMember,(session_id,student_id))
+        if not row or not member: raise HTTPException(404,'Roster entry not found')
+        form=await request.form(); status=str(form.get('status','')); reason=str(form.get('reason','')).strip()
+        if status not in ('present','absent','late','excused') or not reason or len(reason)>500: raise HTTPException(400,'Status and reason required')
+        record=session.scalar(select(Attendance).where(Attendance.session_id==session_id,Attendance.user_id==student_id))
+        previous=effective_status(member,record,row,now())
+        member.status=status
+        session.add(AttendanceAudit(session_id=session_id,user_id=student_id,admin_id=user.id,previous=previous,status=status,reason=reason,changed_at=now()))
+        session.commit(); return redirect(f'/admin/sessions/{session_id}/records')
     def close_session(session,session_id):
         row=session.get(AttendanceSession,session_id,with_for_update=True)
         if not row: raise HTTPException(404,'Session not found')
@@ -273,7 +348,11 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         return row
     @app.post('/admin/sessions', dependencies=[Depends(csrf)])
     async def admin_open(request:Request,user=Depends(admin),session=Depends(db)):
-        open_session(session,str((await request.form()).get('title',''))); return redirect('/admin')
+        form=await request.form()
+        try:
+            data=SessionCreate(title=form.get('title',''),subject_id=form.get('subject_id') or None,duration=form.get('duration',60),late_minutes=form.get('late_minutes',10))
+        except ValueError: raise HTTPException(400,'Invalid session settings')
+        open_session(session,data.title,data.subject_id,data.duration,data.late_minutes); return redirect('/admin')
     @app.post('/admin/sessions/{session_id}/close', dependencies=[Depends(csrf)])
     def admin_close(session_id:int,user=Depends(admin),session=Depends(db)):
         close_session(session,session_id); return redirect('/admin')
@@ -297,13 +376,15 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         return [profile(row) for row in session.scalars(select(User).where(User.role=='student'))]
     @app.post('/api/v1/admin/sessions',dependencies=[Depends(api_bearer)],status_code=201)
     def api_open(data:SessionCreate,user=Depends(admin),session=Depends(db)):
-        row=open_session(session,data.title); return {'id':row.id,'title':row.title}
+        row=open_session(session,data.title,data.subject_id,data.duration,data.late_minutes); return {'id':row.id,'title':row.title}
     @app.post('/api/v1/admin/sessions/{session_id}/close',dependencies=[Depends(api_bearer)])
     def api_close(session_id:int,user=Depends(admin),session=Depends(db)):
         return {'closed_at':close_session(session,session_id).closed_at}
     @app.get('/api/v1/admin/sessions/{session_id}/attendance',dependencies=[Depends(api_bearer)])
     def api_records(session_id:int,user=Depends(admin),session=Depends(db)):
-        return [{'student':name,'enrollment':enrollment,'marked_at':marked} for name,enrollment,marked in session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id))]
+        row=session.get(AttendanceSession,session_id)
+        if not row: raise HTTPException(404,'Session not found')
+        return [{'student':u.name,'enrollment':u.enrollment,'marked_at':r.marked_at if r else None,'status':status} for u,r,status in roster_rows(session,row,now())]
     # Optional API clients use bearer authentication.
     app.add_api_route('/api/v1/student/enrollment', save_image, methods=['POST'], dependencies=[Depends(api_bearer)])
     app.add_api_route('/api/v1/student/attendance', mark_attendance, methods=['POST'], dependencies=[Depends(api_bearer)])
@@ -313,13 +394,14 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         session.commit()
         return {'ok': True}
     def session_info(row):
-        return {'id': row.id, 'title': row.title, 'opened_at': row.opened_at, 'closed_at': row.closed_at}
+        return {'id': row.id, 'title': row.title, 'opened_at': row.opened_at, 'closed_at': row.closed_at,'subject_id':row.subject_id,'ends_at':row.ends_at,'late_at':row.late_at}
     @app.get('/api/v1/admin/sessions', dependencies=[Depends(api_bearer)])
     def api_sessions(user=Depends(admin), session=Depends(db)):
         return [session_info(row) for row in session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc()))]
     @app.get('/api/v1/student/overview', dependencies=[Depends(api_bearer)])
     def api_overview(user=Depends(student), session=Depends(db)):
-        active = session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1))
-        rows = session.execute(select(Attendance, AttendanceSession.title).join(AttendanceSession, Attendance.session_id == AttendanceSession.id).where(Attendance.user_id == user.id).order_by(Attendance.id.desc()))
-        return {'active': session_info(active) if active else None, 'records': [{'session_id': record.session_id, 'title': title, 'marked_at': record.marked_at} for record, title in rows]}
+        available = session.scalars(active_sessions(session,user.id,now())).all()
+        active = available[0] if available else None
+        records=get_attendance(user,session)
+        return {'active': session_info(active) if active else None, 'available':[session_info(r) for r in available], 'records': [{'session_id':r['session_id'],'title':r['Session'],'marked_at':r['Time'] or None,'status':r['Status']} for r in records]}
     return app

@@ -26,6 +26,10 @@ class AttendanceSession(Base):
     title: Mapped[str] = mapped_column(String(200))
     opened_at: Mapped[str] = mapped_column(String(40))
     closed_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    subject_id: Mapped[int | None] = mapped_column(ForeignKey('subjects.id'), nullable=True)
+    ends_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    late_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    roster_locked: Mapped[bool] = mapped_column(default=False, server_default='false')
 
 class Attendance(Base):
     __tablename__ = 'attendance_records'
@@ -34,6 +38,40 @@ class Attendance(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
     session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'))
     marked_at: Mapped[str] = mapped_column(String(40))
+
+class ClassGroup(Base):
+    __tablename__ = 'class_groups'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), unique=True)
+
+class Subject(Base):
+    __tablename__ = 'subjects'
+    __table_args__ = (UniqueConstraint('class_id', 'name'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    class_id: Mapped[int] = mapped_column(ForeignKey('class_groups.id'))
+    name: Mapped[str] = mapped_column(String(200))
+
+class ClassMember(Base):
+    __tablename__ = 'class_members'
+    class_id: Mapped[int] = mapped_column(ForeignKey('class_groups.id'), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), primary_key=True)
+
+class SessionMember(Base):
+    __tablename__ = 'session_members'
+    session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), primary_key=True)
+    status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+class AttendanceAudit(Base):
+    __tablename__ = 'attendance_audit'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'))
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
+    admin_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
+    previous: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(String(500))
+    changed_at: Mapped[str] = mapped_column(String(40))
 
 class RefreshToken(Base):
     __tablename__ = 'refresh_tokens'
