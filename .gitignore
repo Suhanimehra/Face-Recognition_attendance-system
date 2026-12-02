@@ -31,3 +31,7 @@ Thumbs.db
 
 # Downloaded pretrained model weights
 models/
+
+# Frontend build output
+frontend/node_modules/
+frontend/dist/

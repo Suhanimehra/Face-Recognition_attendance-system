@@ -21,7 +21,7 @@ Open http://127.0.0.1:5000. Sign in with the administrator enrollment number and
 
 ## APIs
 
-Swagger UI: `/docs`. The JSON endpoints use 15-minute JWT access tokens and opaque, single-use rotating refresh tokens (7 days). Login uses an enrollment number and password. Use Bearer authorization for protected JSON endpoints. API logout revokes the provided refresh token; existing access tokens remain valid until expiry. Browser endpoints continue to support camera enrollment and attendance with session cookies and CSRF tokens; JSON equivalents for camera uploads and student attendance are planned for the React integration. Public registration creates students only. Administrator accounts must be created through the CLI.
+Swagger UI: `/docs`. The JSON endpoints use 15-minute JWT access tokens and opaque, single-use rotating refresh tokens (7 days). Login uses an enrollment number and password. Use Bearer authorization for protected JSON endpoints. API logout revokes the provided refresh token; existing access tokens remain valid until expiry. Browser endpoints continue to support camera enrollment and attendance with session cookies and CSRF tokens; JSON equivalents are also available for API clients. Public registration creates students only. Administrator accounts must be created through the CLI.
 
 - `POST /api/v1/auth/register`, `/login`, `/refresh`, `/logout` (under `/api/v1/auth`)
 - `GET /api/v1/me`
@@ -66,3 +66,7 @@ Do not commit evaluation data. No liveness or presentation-attack detection is
 implemented; static photos may be accepted. This is a portfolio prototype, not
 suitable for consequential attendance decisions. A manual alternative is needed.
 Cloud deployment must provision both model files and the persistent encryption key.
+
+## P3 Presence workspace
+
+The application serves its Jinja2 templates, CSS and browser camera JavaScript from FastAPI. No Node.js or npm is needed. Run `python app.py` and visit http://127.0.0.1:5000. The UI uses secure session cookies and CSRF protection; the bearer-token API remains available for optional clients. Administrator records are role protected. Camera access requires localhost or HTTPS. The application is a demonstration; no liveness detection is implemented.

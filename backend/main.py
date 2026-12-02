@@ -143,6 +143,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         return {'status':'ok'}
     @app.get('/', response_class=HTMLResponse)
     def front(request: Request): return page(request,'front.html')
+    @app.get('/login', response_class=HTMLResponse)
+    def login_page(request: Request): return page(request,'login.html')
     @app.get('/register', response_class=HTMLResponse)
     def register(request: Request): return page(request,'register.html')
     @app.post('/register', dependencies=[Depends(csrf)])
@@ -170,8 +172,10 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def capture(request: Request, user=Depends(student)):
         return redirect('/attendance') if is_current(user.model) else page(request,'capture.html',username=user.name)
     @app.get('/attendance')
-    def attendance(request: Request, user=Depends(student)):
-        return page(request,'attendance.html',username=user.name) if is_current(user.model) else redirect('/capture')
+    def attendance(request: Request, user=Depends(student), session=Depends(db)):
+        if not is_current(user.model): return redirect('/capture')
+        active = session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1))
+        return page(request,'attendance.html',username=user.name,active=active)
     @app.post('/save_image', dependencies=[Depends(csrf)])
     async def save_image(request: Request, user=Depends(student), session=Depends(db)):
         form = await request.form()
@@ -195,6 +199,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except VisionError as exc: raise HTTPException(400,str(exc))
         active=session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1).with_for_update())
         if active is None: raise HTTPException(409,'No open attendance session')
+        expected = form.get('session_id')
+        if expected is not None and str(active.id) != expected: raise HTTPException(409,'Active session changed; refresh and try again')
         refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
         if refreshed.model != model: raise HTTPException(409,'Enrollment changed')
         session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
@@ -203,13 +209,21 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         return {'ok':True,'created':created}
     @app.get('/get_attendance')
     def get_attendance(user=Depends(student),session=Depends(db)):
-        return [{'Name':user.name,'Time':r.marked_at} for r in session.scalars(select(Attendance).where(Attendance.user_id==user.id).order_by(Attendance.id.desc()))]
+        return [{'Name':user.name,'Time':r.marked_at,'Session':title} for r,title in session.execute(select(Attendance,AttendanceSession.title).join(AttendanceSession,Attendance.session_id==AttendanceSession.id).where(Attendance.user_id==user.id).order_by(Attendance.id.desc()))]
     @app.post('/delete_enrollment', dependencies=[Depends(csrf)])
     def delete_enrollment(user=Depends(student),session=Depends(db)):
         user.model=None; session.commit(); return redirect('/capture')
     @app.get('/admin')
     def admin_page(request: Request,user=Depends(admin),session=Depends(db)):
-        return page(request,'admin.html',sessions=session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all(),students=session.scalars(select(User).where(User.role=='student')).all())
+        sessions = session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all()
+        students = session.scalars(select(User).where(User.role=='student').order_by(User.name)).all()
+        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name)
+    @app.get('/admin/sessions/{session_id}/records')
+    def admin_session_records(request: Request,session_id:int,user=Depends(admin),session=Depends(db)):
+        row=session.get(AttendanceSession,session_id)
+        if not row: raise HTTPException(404,'Session not found')
+        records=session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id).order_by(Attendance.marked_at.desc())).all()
+        return page(request,'records.html',attendance_session=row,records=records,username=user.name)
     def open_session(session,title):
         title=title.strip()
         if not title or len(title)>200: raise HTTPException(400,'Invalid title')
@@ -252,4 +266,22 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     @app.get('/api/v1/admin/sessions/{session_id}/attendance',dependencies=[Depends(api_bearer)])
     def api_records(session_id:int,user=Depends(admin),session=Depends(db)):
         return [{'student':name,'enrollment':enrollment,'marked_at':marked} for name,enrollment,marked in session.execute(select(User.name,User.enrollment,Attendance.marked_at).join(Attendance,Attendance.user_id==User.id).where(Attendance.session_id==session_id))]
+    # Optional API clients use bearer authentication.
+    app.add_api_route('/api/v1/student/enrollment', save_image, methods=['POST'], dependencies=[Depends(api_bearer)])
+    app.add_api_route('/api/v1/student/attendance', mark_attendance, methods=['POST'], dependencies=[Depends(api_bearer)])
+    @app.delete('/api/v1/student/enrollment', dependencies=[Depends(api_bearer)])
+    def api_delete_enrollment(user=Depends(student), session=Depends(db)):
+        user.model = None
+        session.commit()
+        return {'ok': True}
+    def session_info(row):
+        return {'id': row.id, 'title': row.title, 'opened_at': row.opened_at, 'closed_at': row.closed_at}
+    @app.get('/api/v1/admin/sessions', dependencies=[Depends(api_bearer)])
+    def api_sessions(user=Depends(admin), session=Depends(db)):
+        return [session_info(row) for row in session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc()))]
+    @app.get('/api/v1/student/overview', dependencies=[Depends(api_bearer)])
+    def api_overview(user=Depends(student), session=Depends(db)):
+        active = session.scalar(select(AttendanceSession).where(AttendanceSession.closed_at.is_(None)).order_by(AttendanceSession.id.desc()).limit(1))
+        rows = session.execute(select(Attendance, AttendanceSession.title).join(AttendanceSession, Attendance.session_id == AttendanceSession.id).where(Attendance.user_id == user.id).order_by(Attendance.id.desc()))
+        return {'active': session_info(active) if active else None, 'records': [{'session_id': record.session_id, 'title': title, 'marked_at': record.marked_at} for record, title in rows]}
     return app

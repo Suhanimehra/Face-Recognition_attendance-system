@@ -28,10 +28,10 @@ async function records() {
   const list = document.querySelector('#records');
   if (!list) return;
   const response = await fetch('/get_attendance');
-  if (!response.ok) return;
+  if (!response.ok) throw Error('Could not load attendance records.');
   list.replaceChildren(...(await response.json()).map(row => {
     const item = document.createElement('li');
-    item.textContent = row.Time;
+    item.textContent = `${row.Session || 'Attendance'} — ${row.Time}`;
     return item;
   }));
 }
@@ -51,7 +51,11 @@ capture.addEventListener('click', async () => {
       images.push(blob);
       if (images.length < 3) { status.textContent = `${images.length}/3 captured`; return; }
       images.forEach(image => form.append('images', image, 'face.jpg'));
-    } else form.append('image', blob, 'face.jpg');
+    } else {
+      if (!main.dataset.session) throw Error('No active session. Refresh the page.');
+      form.append('session_id', main.dataset.session);
+      form.append('image', blob, 'face.jpg');
+    }
     const response = await fetch(enroll ? '/save_image' : '/mark_attendance', {
       method: 'POST', headers: {'X-CSRF-Token': main.dataset.csrf}, body: form
     });
@@ -63,4 +67,4 @@ capture.addEventListener('click', async () => {
   } catch (error) { images.length = 0; status.textContent = error.message; }
   finally { capture.disabled = false; }
 });
-records().catch(() => {});
+records().catch(() => { const list = document.querySelector('#records'); if (list) list.textContent = 'Unable to load records. Refresh to retry.'; });

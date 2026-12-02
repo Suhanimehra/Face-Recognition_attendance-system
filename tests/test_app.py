@@ -100,3 +100,43 @@ def test_legacy_enrollment_can_be_replaced(client, monkeypatch):
     assert upload().status_code==200
     assert upload().status_code==409
     assert client.get('/attendance').status_code==200
+
+
+def test_react_bearer_workflow(client, monkeypatch):
+    monkeypatch.setattr('backend.main.enroll', lambda images: b'SFACE1:react-model')
+    monkeypatch.setattr('backend.main.verify', lambda image, model: model == b'SFACE1:react-model')
+    assert client.post('/api/v1/auth/register', json=DATA).status_code == 201
+    student = bearer(auth(client))
+    admin = bearer(auth(client, 'ADMIN'))
+    assert client.get('/api/v1/student/overview').status_code == 401
+    assert client.get('/api/v1/student/overview', headers=admin).status_code == 403
+    assert client.get('/api/v1/admin/sessions', headers=student).status_code == 403
+    files = [('images', ('face.jpg', b'img'+bytes([i]), 'image/jpeg')) for i in range(3)]
+    assert client.post('/api/v1/student/enrollment', files=files, headers=student).status_code == 200
+    sid = client.post('/api/v1/admin/sessions', json={'title':'React'}, headers=admin).json()['id']
+    assert client.get('/api/v1/admin/sessions', headers=admin).json()[0]['id'] == sid
+    assert client.get('/api/v1/student/overview', headers=student).json()['active']['id'] == sid
+    def mark():
+        return client.post('/api/v1/student/attendance', files={'image':('face.jpg',b'face','image/jpeg')}, headers=student)
+    assert client.post('/api/v1/student/attendance', files={'image':('face.jpg',b'face','image/jpeg')}, data={'session_id':str(sid+1)}, headers=student).status_code == 409
+    assert mark().json()['created'] is True
+    assert mark().json()['created'] is False
+    assert client.get('/api/v1/student/overview', headers=student).json()['records'][0]['title'] == 'React'
+    assert client.delete('/api/v1/student/enrollment', headers=student).status_code == 200
+    assert mark().status_code == 409
+
+
+def test_server_rendered_workspace(client):
+    assert 'Attendance, made simpler.' in client.get('/').text
+    assert 'Enrollment number' in client.get('/login').text
+    assert 'Create your account' in client.get('/register').text
+    assert client.get('/admin/sessions/1/records').status_code == 401
+    client.post('/verify_user', data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']})
+    assert 'Attendance overview' in client.get('/admin').text
+    assert client.get('/admin/sessions/999/records').status_code == 404
+    client.post('/admin/sessions',data={'csrf_token':csrf(client),'title':'Physics demo'})
+    response=client.get('/admin/sessions/1/records')
+    assert response.status_code == 200 and 'Physics demo' in response.text
+    client.post('/logout',data={'csrf_token':csrf(client)})
+    client.post('/register',data={**DATA,'consent':'yes','csrf_token':csrf(client)})
+    assert client.get('/admin/sessions/1/records').status_code == 403
