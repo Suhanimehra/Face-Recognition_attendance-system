@@ -291,3 +291,13 @@ def test_p8_percentage():
     assert summarize(rows)['percentage']==66.7
     assert summarize([])['percentage'] is None
     assert local_time('2026-12-02T00:00:00+00:00')=='02 Dec 2026, 05:30 IST'
+
+
+def test_browser_session_redirect_and_security_policy(client):
+    result = client.get('/admin', headers={'Accept':'text/html'}, follow_redirects=False)
+    assert result.status_code == 303 and result.headers['location'] == '/login'
+    assert client.get('/admin').status_code == 401
+    response = client.get('/')
+    assert "object-src 'none'" in response.headers['content-security-policy']
+    assert '/static/workspace.js' in response.text
+    assert client.get('/docs').status_code == 200

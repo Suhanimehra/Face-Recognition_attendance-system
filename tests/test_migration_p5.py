@@ -27,8 +27,9 @@ def test_upgrade_preserves_legacy_attendance(tmp_path, monkeypatch):
         conn.execute(text("UPDATE accounts SET recovery_digest='old-code' WHERE id=1"))
     command.upgrade(cfg,'head')
     with engine.connect() as conn:
-        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one()=='0006'
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one()=='0007'
         from sqlalchemy import inspect
+        assert any(i['name']=='ix_session_members_user_id' for i in inspect(conn).get_indexes('session_members'))
         assert 'recovery_digest' not in {column['name'] for column in inspect(conn).get_columns('accounts')}
         assert conn.execute(text('SELECT count(*) FROM attendance_records')).scalar_one()==1
         assert conn.execute(text('SELECT count(*) FROM accounts')).scalar_one()==1

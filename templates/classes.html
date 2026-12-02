@@ -22,7 +22,7 @@
         <label class="grow">Class name<input name="name" value="{{ g.name }}" required maxlength="200"></label>
         <button class="secondary">Save changes</button>
       </form>
-      <form method="post" action="/admin/classes/{{ g.id }}/delete" class="actions" onsubmit="return confirm('Delete this class, its subjects and memberships? Student accounts will remain.');">
+      <form method="post" action="/admin/classes/{{ g.id }}/delete" class="actions" data-confirm="Delete this class, its subjects and memberships? Student accounts will remain.">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button class="danger">Delete class</button>
       </form>
@@ -37,7 +37,7 @@
         <label class="grow">Subject name<input name="name" value="{{ s.name }}" required maxlength="200"></label>
         <button class="secondary">Save changes</button>
       </form>
-      <form method="post" action="/admin/classes/{{ g.id }}/subjects/{{ s.id }}/delete" onsubmit="return confirm('Delete this subject?');">
+      <form method="post" action="/admin/classes/{{ g.id }}/subjects/{{ s.id }}/delete" data-confirm="Delete this subject?">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button class="danger">Delete subject</button>
       </form>

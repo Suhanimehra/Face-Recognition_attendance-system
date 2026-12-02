@@ -1,9 +1,9 @@
 from sqlalchemy import create_engine, ForeignKey, String, Text, LargeBinary, UniqueConstraint, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
-from dotenv import load_dotenv
+from .config import load_environment
 
-load_dotenv()
+load_environment()
 class Base(DeclarativeBase):
     pass
 
@@ -28,7 +28,7 @@ class AttendanceSession(Base):
     title: Mapped[str] = mapped_column(String(200))
     opened_at: Mapped[str] = mapped_column(String(40))
     closed_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    subject_id: Mapped[int | None] = mapped_column(ForeignKey('subjects.id'), nullable=True)
+    subject_id: Mapped[int | None] = mapped_column(ForeignKey('subjects.id'), nullable=True, index=True)
     ends_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     late_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     roster_locked: Mapped[bool] = mapped_column(default=False, server_default='false')
@@ -38,7 +38,7 @@ class Attendance(Base):
     __table_args__ = (UniqueConstraint('user_id', 'session_id'),)
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
-    session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'))
+    session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'), index=True)
     marked_at: Mapped[str] = mapped_column(String(40))
 
 class ClassGroup(Base):
@@ -56,18 +56,18 @@ class Subject(Base):
 class ClassMember(Base):
     __tablename__ = 'class_members'
     class_id: Mapped[int] = mapped_column(ForeignKey('class_groups.id'), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), primary_key=True, index=True)
 
 class SessionMember(Base):
     __tablename__ = 'session_members'
     session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'), primary_key=True, index=True)
     status: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
 class AttendanceAudit(Base):
     __tablename__ = 'attendance_audit'
     id: Mapped[int] = mapped_column(primary_key=True)
-    session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'))
+    session_id: Mapped[int] = mapped_column(ForeignKey('attendance_sessions.id'), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
     admin_id: Mapped[int] = mapped_column(ForeignKey('accounts.id'))
     previous: Mapped[str] = mapped_column(String(20))
@@ -78,7 +78,7 @@ class AttendanceAudit(Base):
 class RefreshToken(Base):
     __tablename__ = 'refresh_tokens'
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id', ondelete='CASCADE'))
+    user_id: Mapped[int] = mapped_column(ForeignKey('accounts.id', ondelete='CASCADE'), index=True)
     expires: Mapped[int] = mapped_column()
 
 
@@ -92,6 +92,8 @@ def make_engine(url):
         options['connect_args'] = {'check_same_thread': False}
         if url.endswith(':memory:'):
             options['poolclass'] = StaticPool
+    else:
+        options.update(pool_size=3, max_overflow=2, pool_timeout=15, pool_recycle=300)
     engine = create_engine(url, **options)
     if url.startswith('sqlite'):
         @event.listens_for(engine, 'connect')
