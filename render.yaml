@@ -13,7 +13,5 @@ services:
         sync: false
       - key: COOKIE_SECURE
         value: '1'
-      - key: FACE_BLUR_THRESHOLD
-        value: '20'
       - key: SFACE_THRESHOLD
         value: '0.5'

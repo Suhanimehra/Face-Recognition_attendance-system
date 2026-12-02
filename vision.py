@@ -56,17 +56,7 @@ def _models():
 def check_ready():
     _cipher()
     _threshold()
-    _blur_threshold()
     _models()
-
-def _blur_threshold():
-    try:
-        value = float(os.getenv("FACE_BLUR_THRESHOLD", "20"))
-        if not np.isfinite(value) or not 0 < value <= 1000:
-            raise ValueError()
-        return value
-    except ValueError as exc:
-        raise VisionError("Invalid blur threshold configuration.") from exc
 
 def normalize(vector):
     v = np.asarray(vector, dtype=np.float32).reshape(-1)
@@ -93,6 +83,22 @@ def _detect_faces(detector, image):
     return faces
 
 
+def _detect_with_retry(detector, image):
+    """Retry only a missed detection, preserving all in-region candidates."""
+    faces = _detect_faces(detector, image)
+    if faces is not None and len(faces):
+        return faces
+    # Mild contrast correction helps backlit or low-contrast mobile captures.
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    lab[:, :, 0] = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+    enhanced = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    detector.setScoreThreshold(0.70)
+    try:
+        return _detect_faces(detector, enhanced)
+    finally:
+        detector.setScoreThreshold(0.85)
+
+
 def _embedding(data):
     if not data or len(data) > 512_000:
         raise VisionError('Invalid image size.')
@@ -103,7 +109,7 @@ def _embedding(data):
         with _LOCK:
             detector, recognizer = _models()
             h, w = image.shape[:2]
-            faces = _detect_faces(detector, image)
+            faces = _detect_with_retry(detector, image)
             if faces is None or len(faces) == 0:
                 raise VisionError('No clear face detected. Center your entire face in the capture area and improve lighting.')
             if len(faces) > 1:
@@ -116,9 +122,6 @@ def _embedding(data):
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             if not 45 <= float(gray.mean()) <= 215:
                 raise VisionError('Improve lighting on your face.')
-            blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            if blur_score < _blur_threshold():
-                raise VisionError(f'Image is blurry ({blur_score:.1f}). Hold still and try again.')
             aligned = recognizer.alignCrop(image, row)
             return normalize(recognizer.feature(aligned))
     except cv2.error as exc:

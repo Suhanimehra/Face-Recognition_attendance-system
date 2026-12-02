@@ -61,6 +61,8 @@ def test_face_count_feedback(monkeypatch, faces, message):
     class Detector:
         def setInputSize(self, size):
             pass
+        def setScoreThreshold(self, threshold):
+            pass
         def detect(self, image):
             return 1, faces
     monkeypatch.setattr(vision, '_models', lambda: (Detector(), None))
@@ -80,3 +82,36 @@ def test_detector_resize_maps_landmarks_back():
     faces = vision._detect_faces(Detector(), np.zeros((960,480,3),dtype=np.uint8))
     np.testing.assert_allclose(faces[0,:14], [40,60,200,240,80,100,160,100,120,140,90,200,150,200])
     assert faces[0,14] == pytest.approx(0.91)
+
+
+@pytest.mark.parametrize('fallback_count', [1, 2])
+def test_missed_detection_retry_and_soft_image(monkeypatch, fallback_count):
+    row = np.array([50, 50, 120, 140, 80, 90, 140, 90, 110, 120, 85, 155, 135, 155, 0.76], dtype=np.float32)
+    class Detector:
+        def __init__(self):
+            self.threshold = 0.85
+            self.calls = 0
+        def setInputSize(self, size):
+            pass
+        def setScoreThreshold(self, threshold):
+            self.threshold = threshold
+        def detect(self, image):
+            self.calls += 1
+            return 1, None if self.threshold == 0.85 else np.stack([row] * fallback_count)
+    class Recognizer:
+        def alignCrop(self, image, face):
+            return image
+        def feature(self, image):
+            return np.ones((1, 128), dtype=np.float32)
+    detector = Detector()
+    monkeypatch.setattr(vision, '_models', lambda: (detector, Recognizer()))
+    monkeypatch.setenv('FACE_BLUR_THRESHOLD', '1000')
+    ok, image = vision.cv2.imencode('.jpg', np.full((240, 240, 3), 128, dtype=np.uint8))
+    assert ok
+    if fallback_count == 1:
+        assert vision.embedding(image.tobytes()).shape == (128,)
+    else:
+        with pytest.raises(vision.VisionError, match='Multiple faces detected'):
+            vision.embedding(image.tobytes())
+    assert detector.calls == 2
+    assert detector.threshold == 0.85
