@@ -217,3 +217,36 @@ def test_expired_session_and_late_status(client, monkeypatch):
     monkeypatch.setattr('backend.main.now',lambda:(future+timedelta(minutes=20)).isoformat())
     assert mark().status_code==409
     assert client.get('/api/v1/student/overview',headers=student).json()['available']==[]
+
+
+def test_class_subject_management(client):
+    uid=client.post('/api/v1/auth/register',json=DATA).json()['id']
+    client.post('/verify_user',data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']})
+    token=csrf(client)
+    def post(path,**fields): return client.post(path,data={'csrf_token':token,**fields},follow_redirects=False)
+    def message(path, expected, **fields):
+        response=post(path,**fields)
+        assert response.status_code==303
+        assert expected in client.get(response.headers['location']).text
+    assert post('/admin/classes',name='Batch A').status_code==303
+    message('/admin/classes','A class with this name already exists.',name='Batch A')
+    assert post('/admin/classes/1/subjects',name='Python').status_code==303
+    message('/admin/classes/1/subjects','A subject with this name already exists',name='Python')
+    message('/admin/classes/1/edit','Class updated.',name='CSE A')
+    message('/admin/classes/1/subjects/1/edit','Subject updated.',name='ML')
+    assert 'ML (CSE A)' in client.get('/admin').text
+    assert post('/admin/classes/1/members',user_id=uid,action='add').status_code==303
+    assert post('/admin/sessions',title='Lecture',subject_id=1).status_code==303
+    message('/admin/classes/1/subjects/1/delete','Cannot delete this subject')
+    message('/admin/classes/1/delete','Cannot delete this class')
+    assert client.get('/admin/sessions/1/records').status_code==200
+    assert post('/admin/classes',name='Unused').status_code==303
+    assert post('/admin/classes/2/subjects',name='Unused subject').status_code==303
+    assert post('/admin/classes/2/members',user_id=uid,action='add').status_code==303
+    message('/admin/classes/2/subjects/2/delete','Subject deleted.')
+    assert post('/admin/classes/2/subjects',name='Another subject').status_code==303
+    message('/admin/classes/2/delete','Class deleted.')
+    assert 'Unused' not in client.get('/admin/classes').text
+    assert client.get('/api/v1/me',headers=bearer(auth(client))).status_code==200
+    assert client.post('/admin/classes/1/delete',data={'csrf_token':token},headers=bearer(auth(client))).status_code==403
+    assert client.post('/admin/classes/1/delete',data={}).status_code==403

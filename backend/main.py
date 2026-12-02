@@ -154,6 +154,14 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         return response
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
+        path = request.url.path
+        if request.method == 'POST' and exc.status_code in (400, 404, 409):
+            if path == '/admin/classes' or path.startswith('/admin/classes/'):
+                request.session['message'] = str(exc.detail)
+                return redirect('/admin/classes')
+            if path == '/admin/sessions':
+                request.session['message'] = str(exc.detail)
+                return redirect('/admin')
         return JSONResponse({'error':exc.detail}, status_code=exc.status_code, headers=exc.headers)
     @app.get('/health')
     def health(session=Depends(db)):
@@ -264,7 +272,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def admin_page(request: Request,user=Depends(admin),session=Depends(db)):
         sessions = session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all()
         students = session.scalars(select(User).where(User.role=='student').order_by(User.name)).all()
-        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name, subjects=session.scalars(select(Subject).order_by(Subject.name)).all(), timestamp=now(),open_count=sum(not r.closed_at and (not r.ends_at or r.ends_at>now()) for r in sessions))
+        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name, class_names={g.id:g.name for g in session.scalars(select(ClassGroup))}, subjects=session.scalars(select(Subject).order_by(Subject.name)).all(), timestamp=now(),open_count=sum(not r.closed_at and (not r.ends_at or r.ends_at>now()) for r in sessions))
     @app.get('/admin/sessions/{session_id}/records')
     def admin_session_records(request: Request,session_id:int,user=Depends(admin),session=Depends(db)):
         row=session.get(AttendanceSession,session_id)
@@ -306,16 +314,69 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         value=str(value).strip()
         if not value or len(value)>200: raise HTTPException(400,'Invalid name')
         return value
-    def commit_unique(session):
+    def commit_unique(session, message='Already exists'):
         try: session.commit()
-        except IntegrityError: session.rollback(); raise HTTPException(409,'Already exists')
+        except IntegrityError: session.rollback(); raise HTTPException(409,message)
     @app.post('/admin/classes',dependencies=[Depends(csrf)])
     async def add_class(request:Request,user=Depends(admin),session=Depends(db)):
-        session.add(ClassGroup(name=clean_name((await request.form()).get('name','')))); commit_unique(session); return redirect('/admin/classes')
+        session.add(ClassGroup(name=clean_name((await request.form()).get('name','')))); commit_unique(session, 'A class with this name already exists.'); return redirect('/admin/classes')
     @app.post('/admin/classes/{class_id}/subjects',dependencies=[Depends(csrf)])
     async def add_subject(class_id:int,request:Request,user=Depends(admin),session=Depends(db)):
         if not session.get(ClassGroup,class_id): raise HTTPException(404,'Class not found')
-        session.add(Subject(class_id=class_id,name=clean_name((await request.form()).get('name','')))); commit_unique(session); return redirect('/admin/classes')
+        session.add(Subject(class_id=class_id,name=clean_name((await request.form()).get('name','')))); commit_unique(session, 'A subject with this name already exists in this class.'); return redirect('/admin/classes')
+    def get_class(session, class_id):
+        group = session.get(ClassGroup, class_id, with_for_update=True)
+        if not group: raise HTTPException(404, 'Class not found.')
+        return group
+    def get_subject(session, class_id, subject_id):
+        subject = session.get(Subject, subject_id, with_for_update=True)
+        if not subject or subject.class_id != class_id:
+            raise HTTPException(404, 'Subject not found in this class.')
+        return subject
+    @app.post('/admin/classes/{class_id}/edit', dependencies=[Depends(csrf)])
+    async def edit_class(class_id:int, request:Request, user=Depends(admin), session=Depends(db)):
+        group = get_class(session, class_id)
+        group.name = clean_name((await request.form()).get('name',''))
+        commit_unique(session, 'A class with this name already exists.')
+        request.session['message'] = 'Class updated.'
+        return redirect('/admin/classes')
+    @app.post('/admin/classes/{class_id}/subjects/{subject_id}/edit', dependencies=[Depends(csrf)])
+    async def edit_subject(class_id:int, subject_id:int, request:Request, user=Depends(admin), session=Depends(db)):
+        get_class(session, class_id)
+        subject = get_subject(session, class_id, subject_id)
+        subject.name = clean_name((await request.form()).get('name',''))
+        commit_unique(session, 'A subject with this name already exists in this class.')
+        request.session['message'] = 'Subject updated.'
+        return redirect('/admin/classes')
+    @app.post('/admin/classes/{class_id}/subjects/{subject_id}/delete', dependencies=[Depends(csrf)])
+    def delete_subject(class_id:int, subject_id:int, request:Request, user=Depends(admin), session=Depends(db)):
+        get_class(session, class_id)
+        subject = get_subject(session, class_id, subject_id)
+        if session.scalar(select(AttendanceSession.id).where(AttendanceSession.subject_id == subject.id).limit(1)) is not None:
+            raise HTTPException(409, 'Cannot delete this subject: attendance sessions reference it.')
+        session.delete(subject)
+        commit_unique(session, 'Cannot delete this subject because it is in use.')
+        request.session['message'] = 'Subject deleted.'
+        return redirect('/admin/classes')
+    @app.post('/admin/classes/{class_id}/delete', dependencies=[Depends(csrf)])
+    def delete_class(class_id:int, request:Request, user=Depends(admin), session=Depends(db)):
+        group = get_class(session, class_id)
+        subjects = session.scalars(select(Subject).where(Subject.class_id == class_id).with_for_update()).all()
+        if subjects and session.scalar(select(AttendanceSession.id).where(AttendanceSession.subject_id.in_([s.id for s in subjects])).limit(1)) is not None:
+            raise HTTPException(409, 'Cannot delete this class: its subjects have attendance sessions.')
+        for member in session.scalars(select(ClassMember).where(ClassMember.class_id == class_id)):
+            session.delete(member)
+        for subject in subjects:
+            session.delete(subject)
+        try:
+            session.flush()
+            session.delete(group)
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            raise HTTPException(409, 'Cannot delete this class because it is in use.')
+        request.session['message'] = 'Class deleted. Student accounts were retained.'
+        return redirect('/admin/classes')
     @app.post('/admin/classes/{class_id}/members',dependencies=[Depends(csrf)])
     async def set_member(class_id:int,request:Request,user=Depends(admin),session=Depends(db)):
         form=await request.form()
