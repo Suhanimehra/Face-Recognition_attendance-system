@@ -9,7 +9,9 @@ from backend.security import password_hash
 DATA=dict(name='Demo',enrollment='DEMO01',email='demo@example.invalid',branch='CSE',year='1',password='demo-password-123',consent=True)
 
 @pytest.fixture
-def client(tmp_path):
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv('REQUIRE_EMAIL_VERIFICATION','0')
+    monkeypatch.setenv('REQUIRE_STUDENT_APPROVAL','0')
     url='sqlite:///'+str(tmp_path/'test.db')
     with TestClient(create_app(url,'x'*40,init_schema=True,secure=False)) as c:
         with Session(make_engine(url)) as s:

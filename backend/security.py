@@ -26,15 +26,15 @@ def digest(token):
 def issue_tokens(db, user, secret):
     now = int(time.time())
     access = jwt.encode({'sub': str(user.id), 'iat': now, 'exp': now + 900,
-                         'iss': 'face-attendance', 'typ': 'access'}, secret, algorithm='HS256')
+                         'iss': 'face-attendance', 'typ': 'access', 'ver': user.auth_version}, secret, algorithm='HS256')
     refresh = secrets.token_urlsafe(48)
     db.add(RefreshToken(digest=digest(refresh), user_id=user.id, expires=now + 604800))
     db.commit()
     return access, refresh
 
-def consume_refresh(db, token):
+def consume_refresh(db, token, *, commit=True):
     # DELETE RETURNING makes refresh rotation single-use even under concurrent requests.
     result = db.execute(delete(RefreshToken).where(RefreshToken.digest == digest(token),
         RefreshToken.expires > int(time.time())).returning(RefreshToken.user_id)).scalar_one_or_none()
-    db.commit()
+    if commit: db.commit()
     return result

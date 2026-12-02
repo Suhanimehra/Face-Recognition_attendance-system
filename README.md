@@ -80,3 +80,31 @@ Run `python scripts/fetch_models.py` to provision official OpenCV Zoo models loc
 Back up your database and run `python -m alembic upgrade head` before starting the updated app. Revision 0002 adds classes, subjects, class membership, session roster snapshots and correction history without deleting historical records or facial enrollments. Existing open legacy sessions are closed during migration; their expected rosters are unknown, so no historical absences are inferred. Downgrade is deliberately disabled because it would destroy the new audit history.
 
 Administrators can open **Manage classes and subjects**, create a class, add subjects and assign registered students. Open a session with a subject, duration (1–480 minutes) and late cutoff (0–duration minutes). General sessions explicitly include all currently registered students. Membership changes only affect future sessions. Students select an eligible open session. Expired sessions reject new marks automatically; no background scheduler is required. Missing marks become absent on closure or expiration. Manual status corrections require a reason and preserve the original verification timestamp and audit history. CSV and student history reflect effective statuses. Session times are UTC. This remains a demonstration system; no reliable liveness detection is provided.
+
+## P6: Account lifecycle
+
+Back up the database, then run `python -m alembic upgrade head` (revision 0003).
+Existing accounts are grandfathered as approved and email-verification-exempt;
+this is not proof of email ownership. Existing attendance, classes and biometric
+models are retained. All existing login sessions and refresh tokens are invalidated.
+
+Visit `/admin/students` for search, pagination, editing, approval, activation,
+face enrollment reset, attendance history and account audit events. `/profile`
+allows name changes and password changes. Enrollment number and email remain
+immutable here to avoid changing identity or bypassing verification.
+
+For a local demo, both `REQUIRE_STUDENT_APPROVAL` and `REQUIRE_EMAIL_VERIFICATION`
+default to `0`. Enable approval with `REQUIRE_STUDENT_APPROVAL=1`; new students
+must be approved before sign-in. To enable verification for new registrations,
+set `REQUIRE_EMAIL_VERIFICATION=1`, `RESEND_API_KEY`, `EMAIL_FROM` (an authorized
+sender on a verified Resend domain) and `PUBLIC_BASE_URL` (the actual HTTPS
+application origin, or http://127.0.0.1:5000 for local testing). Password recovery
+also requires these email delivery settings, even if verification is disabled.
+Verification links expire after 24 hours and reset links after 30 minutes;
+requesting another link invalidates the previous one. Tokens are hashed in the
+database and never logged by the application. Email delivery failures are logged
+without credentials or tokens. Resend verification is available at sign-in.
+Test delivery to a real address before requiring email verification. Keep the
+existing biometric key unchanged. Session revocation invalidates browser and JWT
+sessions on subsequent requests; it does not cancel work already in progress.
+Rate limits remain per-process and are not a substitute for production abuse protection.
