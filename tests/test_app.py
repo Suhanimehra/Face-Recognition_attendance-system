@@ -124,3 +124,19 @@ def test_react_bearer_workflow(client, monkeypatch):
     assert client.get('/api/v1/student/overview', headers=student).json()['records'][0]['title'] == 'React'
     assert client.delete('/api/v1/student/enrollment', headers=student).status_code == 200
     assert mark().status_code == 409
+
+
+def test_server_rendered_workspace(client):
+    assert 'Attendance, made simpler.' in client.get('/').text
+    assert 'Enrollment number' in client.get('/login').text
+    assert 'Create your account' in client.get('/register').text
+    assert client.get('/admin/sessions/1/records').status_code == 401
+    client.post('/verify_user', data={'csrf_token':csrf(client),'enrollment':'ADMIN','password':DATA['password']})
+    assert 'Attendance overview' in client.get('/admin').text
+    assert client.get('/admin/sessions/999/records').status_code == 404
+    client.post('/admin/sessions',data={'csrf_token':csrf(client),'title':'Physics demo'})
+    response=client.get('/admin/sessions/1/records')
+    assert response.status_code == 200 and 'Physics demo' in response.text
+    client.post('/logout',data={'csrf_token':csrf(client)})
+    client.post('/register',data={**DATA,'consent':'yes','csrf_token':csrf(client)})
+    assert client.get('/admin/sessions/1/records').status_code == 403
