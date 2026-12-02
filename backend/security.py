@@ -28,6 +28,7 @@ def issue_tokens(db, user, secret):
     access = jwt.encode({'sub': str(user.id), 'iat': now, 'exp': now + 900,
                          'iss': 'face-attendance', 'typ': 'access', 'ver': user.auth_version}, secret, algorithm='HS256')
     refresh = secrets.token_urlsafe(48)
+    db.execute(delete(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.expires <= now))
     db.add(RefreshToken(digest=digest(refresh), user_id=user.id, expires=now + 604800))
     db.commit()
     return access, refresh

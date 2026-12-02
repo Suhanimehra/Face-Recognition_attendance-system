@@ -14,12 +14,14 @@ from fastapi.security import HTTPBearer
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, text, delete, or_, func
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import select, delete, or_, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from .schemas import Login, Registration, Refresh, SessionCreate
+from .config import settings
+from .routers.health import health_router
 from .database import Base, User, AttendanceSession, Attendance, make_engine
 from .accounts import allowed, revoke, audit
 from .analytics import local_time, report_rows, summarize, by_subject
@@ -29,44 +31,14 @@ from .database import RefreshToken, ClassGroup, Subject, ClassMember, SessionMem
 from .attendance import active_sessions, roster_rows, effective_status
 from vision import enroll, verify, VisionError, is_current, check_ready, embedding, VisionBusy
 from .limits import RateLimiter
-from dotenv import load_dotenv
-
-load_dotenv()
 ROOT = Path(__file__).resolve().parents[1]
 def now():
     return datetime.now(timezone.utc).isoformat()
 
-class Login(BaseModel):
-    enrollment: str = Field(min_length=1, max_length=200)
-    password: str = Field(min_length=12, max_length=128)
-
-class Registration(Login):
-    name: str = Field(min_length=1, max_length=200)
-    email: str = Field(min_length=3, max_length=200)
-    branch: str
-    year: str
-    consent: bool
-
-class Refresh(BaseModel):
-    refresh_token: str = Field(min_length=32, max_length=200)
-
-class SessionCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
-    subject_id: int | None = None
-    duration: int = Field(default=60, ge=1, le=480)
-    late_minutes: int = Field(default=10, ge=0, le=480)
-
-
 def create_app(database_url=None, secret=None, *, init_schema=False, secure=None):
-    secret = secret or os.environ.get('SECRET_KEY', '')
-    if len(secret) < 32:
-        raise RuntimeError('Set SECRET_KEY to at least 32 random characters.')
-    url = database_url or os.environ.get('DATABASE_URL')
-    if not url:
-        raise RuntimeError('Set DATABASE_URL; see .env.example.')
+    secret, url, secure = settings(database_url, secret, secure)
     engine = make_engine(url)
     factory = sessionmaker(engine, expire_on_commit=False)
-    secure = os.environ.get('COOKIE_SECURE') == '1' if secure is None else secure
     @asynccontextmanager
     async def lifespan(app):
         if init_schema:
@@ -160,6 +132,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             return JSONResponse({'error':'Too many requests; try again shortly'}, 429, headers={'Retry-After':'60','Cache-Control':'no-store'})
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
+        if request.url.path not in ('/docs', '/redoc', '/docs/oauth2-redirect'): response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
         response.headers['Permissions-Policy'] = 'camera=(self), microphone=(), geolocation=()'
         if secure:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'
@@ -177,24 +150,12 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             if path == '/admin/sessions':
                 request.session['message'] = str(exc.detail)
                 return redirect('/admin')
+        if exc.status_code == 401 and request.method == 'GET' and 'text/html' in request.headers.get('accept', '') and not path.startswith('/api/') and not request.headers.get('Authorization'):
+            request.session.clear()
+            request.session['message'] = 'Please sign in again.'
+            return redirect('/login')
         return JSONResponse({'error':exc.detail}, status_code=exc.status_code, headers=exc.headers)
-    @app.get('/health')
-    def health(session=Depends(db)):
-        try: session.execute(text('SELECT 1'))
-        except SQLAlchemyError: return JSONResponse({'status':'unavailable'},503)
-        return {'status':'ok'}
-    @app.get('/ready')
-    def ready(session=Depends(db)):
-        try:
-            session.execute(text('SELECT 1'))
-            session.execute(select(User.auth_version).limit(1))
-            session.execute(select(AttendanceSession.roster_locked).limit(1))
-            session.execute(select(SessionMember.user_id).limit(1))
-            check_ready()
-        except (SQLAlchemyError, VisionError):
-            logger.warning('Readiness check failed')
-            return JSONResponse({'status':'unavailable'},503)
-        return {'status':'ready'}
+    app.include_router(health_router(db, lambda: check_ready(), logger))
     @app.get('/', response_class=HTMLResponse)
     def front(request: Request): return page(request,'front.html')
     @app.get('/login', response_class=HTMLResponse)
@@ -305,6 +266,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         version=user.auth_version
         refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
         if not allowed(refreshed) or refreshed.auth_version != version or refreshed.model != model: raise HTTPException(409,'Enrollment changed')
+        if active.ends_at and active.ends_at <= now(): raise HTTPException(409,'Session has closed')
         session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
         try: session.commit(); created=True
         except IntegrityError: session.rollback(); created=False
@@ -312,11 +274,14 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     @app.get('/get_attendance')
     def get_attendance(user=Depends(student),session=Depends(db)):
         result=[]
-        query=select(AttendanceSession).where((AttendanceSession.id.in_(select(SessionMember.session_id).where(SessionMember.user_id==user.id))) | (AttendanceSession.id.in_(select(Attendance.session_id).where(Attendance.user_id==user.id)))).order_by(AttendanceSession.id.desc())
-        for row in session.scalars(query):
-            member=session.get(SessionMember,(row.id,user.id))
-            record=session.scalar(select(Attendance).where(Attendance.session_id==row.id,Attendance.user_id==user.id))
-            status=effective_status(member,record,row,now())
+        query = (select(AttendanceSession, SessionMember, Attendance)
+            .outerjoin(SessionMember, (SessionMember.session_id == AttendanceSession.id) & (SessionMember.user_id == user.id))
+            .outerjoin(Attendance, (Attendance.session_id == AttendanceSession.id) & (Attendance.user_id == user.id))
+            .where(or_(SessionMember.user_id.is_not(None), Attendance.user_id.is_not(None)))
+            .order_by(AttendanceSession.id.desc()))
+        timestamp = now()
+        for row, member, record in session.execute(query):
+            status=effective_status(member,record,row,timestamp)
             if status!='pending': result.append({'Name':user.name,'Time':record.marked_at if record else '', 'Session':row.title,'Status':status,'session_id':row.id})
         return result
     @app.post('/delete_enrollment', dependencies=[Depends(csrf)])

@@ -1,121 +1,121 @@
-# Face Attendance — P1
+# Presence — Face Verification Attendance
 
-A consent-based face-verification portfolio demo. FastAPI serves the existing browser interface and versioned JSON APIs. SQLAlchemy and Alembic manage the database; PostgreSQL is the deployment target. The existing LBPH engine is retained until P2. This is not suitable for consequential attendance decisions: recognition thresholds are uncalibrated, spoofing protection is absent and independent identity verification is not implemented.
+Presence is a consent-based, full-stack computer vision portfolio project for managing class attendance. It uses one FastAPI service for the browser interface and REST API, with PostgreSQL for persistent records. No React, Node.js or email service is required to run it.
 
-## Local setup (PowerShell)
+**Demonstration only:** self-registration does not establish institutional identity, recognition accuracy is not yet benchmarked, and photographs or screen replays may defeat verification. Use consenting adult demo participants and a manual alternative; do not use this system for consequential attendance decisions.
+
+## Features
+
+- Administrator and student roles, Argon2 password hashing, signed session cookies, CSRF protection, JWT access tokens and rotating refresh tokens.
+- Immediate student registration; profile and password changes, administrator-assisted recovery and account deactivation. No email verification, approval or public forgot-password flow.
+- Class and subject management, student membership, simultaneous attendance sessions, duration and late cutoffs, immutable session roster snapshots and audited attendance corrections.
+- Browser camera with automatic capture, individual sample feedback and account-scoped face verification.
+- Encrypted facial embeddings, deletion and re-enrollment controls.
+- Attendance dashboards, subject-wise percentages, IST history, filters, CSV export and polling for eligible open sessions.
+
+## Architecture
+
+```text
+Browser (Jinja2 / CSS / JavaScript, HTTPS camera)
+                   |
+           FastAPI application
+          /        |          \
+  Authentication  Attendance  Computer vision
+          |        |          YuNet + SFace (ONNX)
+          +--------+-------------+
+                   |
+      PostgreSQL (SQLAlchemy / Alembic)
+```
+
+`backend/main.py` composes routes and application dependencies. Shared configuration, schemas, health router, account helpers, attendance and analytics live in separate modules. `vision.py` contains the vision pipeline. `templates/` and `static/` serve the UI. `migrations/` tracks schema history; `tests/` covers application regressions. `evaluation/` contains score-based metrics and a CPU inference benchmark.
+
+## Local setup (Windows PowerShell)
+
+Python 3.11 is the deployment target. From the repository root:
 
 ```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt -r requirements-dev.txt
-$env:SECRET_KEY = python -c "import secrets; print(secrets.token_hex(32))"
-$env:DATABASE_URL = 'sqlite:///./p1_local.db'
+Copy-Item .env.example .env
+```
+
+Only copy the template for a new setup; never overwrite existing keys. Edit `.env` using your real values. Generate keys for a new database:
+
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+| Variable | Purpose |
+|---|---|
+| `SECRET_KEY` | At least 32 random characters for signed credentials |
+| `DATABASE_URL` | PostgreSQL connection string or `sqlite:///./local.db` for development |
+| `BIOMETRIC_KEY` | Persistent Fernet encryption key |
+| `COOKIE_SECURE` | `0` for local HTTP; `1` for HTTPS deployment |
+| `FACE_BLUR_THRESHOLD` | Provisional webcam quality threshold, default 20 |
+| `SFACE_THRESHOLD` | Provisional cosine similarity threshold, default 0.5 |
+| `FACE_MODEL_DIR` | Optional model directory override |
+
+Use a Supabase direct connection or session pooler with port 5432 and `sslmode=require`, not transaction pooling. URL-encode password special characters. The app loads the root `.env` automatically; existing process environment variables take precedence. Never commit secrets. Back up the biometric key securely: losing it requires re-enrollment.
+
+```powershell
+python scripts/fetch_models.py
 python -m alembic upgrade head
+python -m alembic current
 python -m backend.create_admin
 python app.py
 ```
 
-SQLite is supported for development only. For PostgreSQL, set `DATABASE_URL` to a PostgreSQL connection URL (e.g. `postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres?sslmode=require`). Use the Supabase direct connection or session pooler, not the transaction pooler. URL-encode special characters in credentials. Run the migration and administrator creation again for the new database. Environment variables are not loaded from `.env` automatically. Do not commit credentials.
+The migration head is `0007`. Back up an existing database before upgrading; this revision adds indexes without deleting records. Create an administrator only when needed. Open http://127.0.0.1:5000. The camera works on localhost or HTTPS.
 
-The schema is new: P0 accounts, attendance and facial models are not imported. Back up the old database; users must register and enroll again. No legacy files are required. Models are stored in the configured database, not in the source tree. Treat them as sensitive biometric data and limit database access; application-level encryption and retention controls are future work.
+## Using Presence
 
-Open http://127.0.0.1:5000. Sign in with the administrator enrollment number and password created by the CLI, open an attendance session, then sign out. Register a student and capture three distinct images. Students mark attendance for the most recently opened active session; close old sessions in the admin page. Duplicate attendance for a student/session is prevented by a database constraint. Close the session when finished. Camera access requires localhost or HTTPS. Browser sessions use signed HttpOnly cookies, CSRF checks and a 15-minute session-cookie lifetime. Sign out after use.
+Administrators create classes and subjects, assign students, then open sessions with a duration and late cutoff. Students select an eligible session, explicitly enable their camera and verify attendance. Rosters are fixed at session creation. Present and late count toward attendance; excused, pending and unknown historical rosters are excluded. Expired sessions reject new marks. Manual corrections require a reason. Historical records remain available when accounts are deactivated.
 
-## APIs
+Students can update their name and change their password while signed in. Enrollment number and email are read-only. For forgotten passwords, an administrator verifies the student's identity and confirms their own password before resetting the student's password. A trusted operator can recover an administrator account with `python -m backend.reset_admin_password`.
 
-Swagger UI: `/docs`. The JSON endpoints use 15-minute JWT access tokens and opaque, single-use rotating refresh tokens (7 days). Login uses an enrollment number and password. Use Bearer authorization for protected JSON endpoints. API logout revokes the provided refresh token; existing access tokens remain valid until expiry. Browser endpoints continue to support camera enrollment and attendance with session cookies and CSRF tokens; JSON equivalents are also available for API clients. Public registration creates students only. Administrator accounts must be created through the CLI.
+## Computer vision
 
-- `POST /api/v1/auth/register`, `/login`, `/refresh`, `/logout` (under `/api/v1/auth`)
-- `GET /api/v1/me`
-- `GET /api/v1/admin/students`
-- `POST /api/v1/admin/sessions`
-- `POST /api/v1/admin/sessions/{session_id}/close`
-- `GET /api/v1/admin/sessions/{session_id}/attendance`
-- `GET /health`
+The CPU inference pipeline uses YuNet detection and landmarks, validates framing, lighting and blur, aligns the face, extracts a normalized 128-dimensional SFace embedding, and compares cosine similarity with the encrypted enrollment centroid. Enrollment requires three consistent images. The application does not persist captured images. Inference concurrency is bounded; thresholds need calibration. No reliable liveness or presentation-attack detection is implemented.
 
-## Tests
+Download the two official OpenCV Zoo ONNX models with `python scripts/fetch_models.py`. They are excluded from Git. The downloader checks file sizes and ONNX parsing, but upstream URLs are not cryptographically pinned.
+
+### Evaluation
+
+Use appropriately licensed or consented held-out genuine/impostor scores in a private CSV with columns `score,genuine` (1 for same identity, 0 for different). Calibrate on separate samples from the final evaluation set. Run:
+
+```powershell
+python -m evaluation.metrics private_data/pairs.csv --threshold 0.5
+python -m evaluation.benchmark private_data/sample1.jpg private_data/sample2.jpg --repeats 5
+```
+
+The metrics command reports FAR, FRR, approximate EER and ROC-AUC; the benchmark reports successful and rejected embedding attempts, mean and p95 successful inference times (including cold model loading on first success). Neither command establishes accuracy without real evaluation data. Keep images and scores private.
+
+## Testing and API
 
 ```powershell
 python -m pytest -v
 ```
 
-Tests use isolated SQLite databases and mock vision for workflow tests. Test real webcam operation, PostgreSQL migrations, TLS and recognition performance separately before any public deployment.
+Tests use isolated SQLite databases and mock inference for application workflows. GitHub Actions checks dependencies, Python and JavaScript syntax and regression tests. Actual PostgreSQL concurrency, webcam accuracy, browser rendering and deployment must be tested separately.
 
-## Deployment
+Swagger: `/docs`; database health: `/health`; schema, model and encryption readiness: `/ready`. REST endpoints under `/api/v1` support student registration/login, token refresh/logout, administrator sessions and records, and student enrollment/attendance. See Swagger for the actual endpoint contracts. The browser uses session cookies with CSRF checks; the REST API uses bearer tokens. Public registration creates student accounts only.
 
-Render and Docker configurations are included. Configure `DATABASE_URL`, a strong `SECRET_KEY` and `COOKIE_SECURE=1` for HTTPS deployment. The startup command migrates the schema and starts Uvicorn. Do not publish real student biometric data. Rate limiting, email/identity verification, calibrated thresholds, liveness, and secure data retention policies remain necessary before public use.
+## Deploy on Render
 
-## P2: SFace verification (prototype)
+1. Push and merge the tested branch. Back up the database.
+2. Create a Docker web service from the repository, or use the included `render.yaml` Blueprint.
+3. Configure `DATABASE_URL`, `SECRET_KEY`, `BIOMETRIC_KEY`, `COOKIE_SECURE=1`, `FACE_BLUR_THRESHOLD=20` and `SFACE_THRESHOLD=0.5`. Retain the original biometric key for an existing database.
+4. Docker provisions model files during build and grants the non-root app user read access. Startup runs `alembic upgrade head` and launches a single Uvicorn worker on Render's `PORT`.
+5. Set the health check path to `/ready`. Verify `/health` and `/ready` return HTTP 200, then test the HTTPS camera and account workflows with consenting demo participants.
 
-Use the pretrained OpenCV Zoo models `face_detection_yunet_2023mar.onnx` and
-`face_recognition_sface_2021dec.onnx`. Download the actual ONNX files (not Git LFS
-pointer files) from https://github.com/opencv/opencv_zoo into `models/`.
-Alternatively set `FACE_MODEL_DIR` to their directory. They are not bundled or
-committed. Generate a separate persistent encryption key with
-`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
-and place it in `.env` as `BIOMETRIC_KEY`. Losing the key requires re-enrollment;
-keep a secure backup. Never commit the key. Existing LBPH enrollments are replaced
-only after a successful new enrollment; existing attendance records are retained.
+Create an administrator locally against the hosted database if none exists. No persistent disk is needed for attendance records; they live in PostgreSQL. Use one worker for the in-memory rate limiter. Cold starts, memory limits and CPU latency depend on hosting resources. Docker and live Render deployment require independent verification.
 
-The pipeline detects exactly one face, checks framing, lighting and blur, aligns
-five landmarks, extracts normalized 128-dimensional SFace embeddings and stores
-an encrypted centroid of three consistent samples. The default cosine threshold
-0.5 is a provisional configuration, not a measured accuracy claim. It must be
-validated with representative, consented held-out genuine/impostor pairs.
-`python evaluation/metrics.py private_data/pairs.csv --threshold 0.5` reports
-FAR, FRR, approximate EER and ROC-AUC from a CSV with `score,genuine` columns.
-Do not commit evaluation data. No liveness or presentation-attack detection is
-implemented; static photos may be accepted. This is a portfolio prototype, not
-suitable for consequential attendance decisions. A manual alternative is needed.
-Cloud deployment must provision both model files and the persistent encryption key.
+## Known limitations
 
-## P3 Presence workspace
-
-The application serves its Jinja2 templates, CSS and browser camera JavaScript from FastAPI. No Node.js or npm is needed. Run `python app.py` and visit http://127.0.0.1:5000. The UI uses secure session cookies and CSRF protection; the bearer-token API remains available for optional clients. Administrator records are role protected. Camera access requires localhost or HTTPS. The application is a demonstration; no liveness detection is implemented.
-
-## P4 deployment (single FastAPI service)
-
-Run `python scripts/fetch_models.py` to provision official OpenCV Zoo models locally. Docker downloads them at build time; the models are not committed. The upstream URLs currently track main and are size-checked and parsed, not cryptographically pinned. Set `DATABASE_URL`, `SECRET_KEY` and `BIOMETRIC_KEY` in Render, retaining the original biometric key if using existing enrollments. Set `COOKIE_SECURE=1` on HTTPS only, and leave it 0 locally. Run `alembic upgrade head` before local startup. Render's Docker command runs migrations automatically. `/health` checks database connectivity and `/ready` checks the schema, model loading and encryption configuration. Use one worker for the bounded in-memory per-IP limiter; distributed deployments require a shared rate limiter. Do not expose the service as a high-stakes attendance system: liveness and real-world accuracy are not established. Use consenting demo participants and provide a manual alternative. Admin session records can be exported as CSV. A new hosted database needs an administrator created using `python -m backend.create_admin` locally against the same database. Never commit `.env`, biometric data or model keys.
-
-## P5: Classes and attendance rosters
-
-Back up your database and run `python -m alembic upgrade head` before starting the updated app. Revision 0002 adds classes, subjects, class membership, session roster snapshots and correction history without deleting historical records or facial enrollments. Existing open legacy sessions are closed during migration; their expected rosters are unknown, so no historical absences are inferred. Downgrade is deliberately disabled because it would destroy the new audit history.
-
-Administrators can open **Manage classes and subjects**, create a class, add subjects and assign registered students. Open a session with a subject, duration (1–480 minutes) and late cutoff (0–duration minutes). General sessions explicitly include all currently registered students. Membership changes only affect future sessions. Students select an eligible open session. Expired sessions reject new marks automatically; no background scheduler is required. Missing marks become absent on closure or expiration. Manual status corrections require a reason and preserve the original verification timestamp and audit history. CSV and student history reflect effective statuses. Session times are UTC. This remains a demonstration system; no reliable liveness detection is provided.
-
-## P6: Account lifecycle
-
-Back up the database, then run `python -m alembic upgrade head` (revision 0006).
-Registration is immediate; no email delivery or approval is required. Existing
-accounts retain their active/disabled status, passwords, biometric models and
-attendance. Previously pending but active accounts can now sign in.
-
-Visit `/admin/students` for search, pagination, editing name/branch/year,
-activation, facial enrollment reset, password reset, attendance and audit events.
-Enrollment numbers and email addresses are read-only. `/profile` supports name
-and password changes. There is no public password recovery page. If a student
-forgets their password, an administrator must
-verify the student's identity, confirm their own password, and set a matching
-12–128 character replacement password. Communicate it privately and ask the
-student to change it immediately. Password resets revoke existing browser and
-API credentials and record an audit event without storing plaintext passwords.
-A trusted server operator can recover an administrator account using
-`python -m backend.reset_admin_password` with database access.
-
-This remains a self-registration demonstration; claimed student identities are
-not independently verified. Keep the existing biometric key unchanged.
-Rate limits remain per-process. No email service configuration is required.
-
-### Guided camera capture (P7)
-
-Enable the camera to begin automatic capture. Enrollment validates each sample on the server before accepting it, and retains accepted samples in browser memory while retrying an invalid sample. The final three-sample submission repeats validation and checks embedding consistency; if that final check fails, capture starts over. Attendance verification stops the camera on success. Stop the camera at any time; automatic retries are bounded to eight attempts per activation, and rate limits still apply. Capture feedback is sampled, not continuous video inference. No liveness detection is claimed: photos and screen replays remain a risk. No new schema or dependencies are required.
-
-### Attendance analytics (P8)
-
-Students can view searchable session history and subject-wise attendance at
-`/attendance/history`. Administrators can manage sessions at `/admin/sessions`
-and filter aggregate reports at `/admin/reports` by class, subject and local date.
-Rates count present and late records divided by present, late and absent records
-from finalized roster-based sessions. Excused, pending and legacy unknown-roster
-sessions do not affect the rate. No eligible records display an em dash rather
-than zero percent. The student camera page polls for eligible unmarked sessions
-every 10 seconds while visible. Camera permission remains an explicit user action.
-Displayed report and session timestamps use IST; stored timestamps remain unchanged.
+- No independent student identity verification or liveness protection.
+- Model weights not pinned by SHA-256; actual accuracy and latency results not yet measured.
+- In-memory rate limits reset on restart and are not distributed.
+- Signed browser cookies are not individually revocable on logout; password changes and administrator session revocation invalidate credentials via account versioning.
+- Some routes remain coupled in the app factory; synchronous ORM operations in async handlers and reporting scalability need further work for institutional use.
