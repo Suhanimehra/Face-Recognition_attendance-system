@@ -22,6 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from .database import Base, User, AttendanceSession, Attendance, make_engine
 from .accounts import allowed, revoke, audit
+from .analytics import local_time, report_rows, summarize, by_subject
 from .database import AccountAudit
 from .security import password_hash, valid_password, issue_tokens, consume_refresh, digest
 from .database import RefreshToken, ClassGroup, Subject, ClassMember, SessionMember, AttendanceAudit
@@ -80,6 +81,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     app.add_middleware(SessionMiddleware, secret_key=secret, https_only=secure, same_site='lax', max_age=900)
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
     templates = Jinja2Templates(directory=ROOT / 'templates')
+    templates.env.filters['ist'] = local_time
     def db():
         with factory() as session:
             yield session
@@ -120,7 +122,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def page(request, template, **context):
         return templates.TemplateResponse(request=request, name=template, context={
             'csrf_token': lambda: request.session.setdefault('csrf', secrets.token_hex(32)),
-            'get_flashed_messages': lambda: [request.session.pop('message')] if 'message' in request.session else [], **context})
+            'role': request.session.get('role') or ('admin' if request.url.path.startswith('/admin') else 'student'), 'get_flashed_messages': lambda: [request.session.pop('message')] if 'message' in request.session else [], **context})
     def redirect(path): return RedirectResponse(path, status_code=303)
     def login(session, enrollment, password):
         user = session.scalar(select(User).where(User.enrollment == enrollment.strip().upper()).with_for_update())
@@ -169,6 +171,9 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             if path == '/admin/classes' or path.startswith('/admin/classes/'):
                 request.session['message'] = str(exc.detail)
                 return redirect('/admin/classes')
+            if path.startswith('/admin/sessions/') and '/records/' in path:
+                request.session['message'] = str(exc.detail)
+                return redirect(path.rsplit('/',1)[0])
             if path == '/admin/sessions':
                 request.session['message'] = str(exc.detail)
                 return redirect('/admin')
@@ -205,7 +210,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except (ValueError, HTTPException):
             request.session['message'] = 'Registration failed. Check fields, consent and account details.'
             return redirect('/register')
-        request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version
+        request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version; request.session['role'] = user.role
         return redirect('/capture')
     @app.post('/verify_user', dependencies=[Depends(csrf)])
     async def verify_user(request: Request, session=Depends(db)):
@@ -213,7 +218,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         try: user = await run_in_threadpool(login, session, str(form.get('enrollment','')), str(form.get('password','')))
         except HTTPException as exc:
             request.session['message'] = str(exc.detail); return redirect('/login')
-        request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version
+        request.session.clear(); request.session['uid'] = user.id; request.session['ver'] = user.auth_version; request.session['role'] = user.role
         return redirect('/admin' if user.role=='admin' else '/attendance' if is_current(user.model) else '/capture')
     @app.post('/logout', dependencies=[Depends(csrf)])
     def logout(request: Request): request.session.clear(); return redirect('/')
@@ -225,7 +230,29 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if not is_current(user.model): return redirect('/capture')
         available = session.scalars(active_sessions(session,user.id,now())).all()
         active = available[0] if available else None
-        return page(request,'attendance.html',username=user.name,active=active,available=available)
+        return page(request,'attendance.html',username=user.name,role='student',active=active,available=available,stats=summarize(report_rows(session,now(),user.id)))
+    @app.get('/attendance/live')
+    def attendance_live(user=Depends(student), session=Depends(db)):
+        available = session.scalars(active_sessions(session,user.id,now())).all()
+        completed = {r['session_id'] for r in get_attendance(user,session)}
+        names = {s.id:(s.name,g.name) for s,g in session.execute(select(Subject,ClassGroup).join(ClassGroup,ClassGroup.id==Subject.class_id))}
+        return {'sessions':[{'id':r.id,'title':r.title,'subject':names.get(r.subject_id,('General','General'))[0],'class_name':names.get(r.subject_id,('General','General'))[1],'deadline':local_time(r.ends_at)} for r in available if r.id not in completed]}
+    @app.get('/attendance/history')
+    def student_history(request:Request,user=Depends(student),session=Depends(db),status:str='',q:str=''):
+        rows=report_rows(session,now(),user.id)
+        visible=[r for r in rows if (not status or r['status']==status) and (not q or q.casefold() in (r['title']+' '+r['subject']+' '+r['group']).casefold())]
+        legacy=[r for r in get_attendance(user,session) if r['session_id'] not in {v['session_id'] for v in rows}]
+        return page(request,'history.html',username=user.name,role='student',rows=visible,stats=summarize(rows),subjects=by_subject(rows),legacy=legacy,status=status,q=q)
+    @app.get('/admin/reports')
+    def admin_reports(request:Request,user=Depends(admin),session=Depends(db),group:str='',subject:str='',start:str='',end:str=''):
+        rows=report_rows(session,now())
+        groups=sorted({r['group'] for r in rows}); subjects=sorted({r['subject'] for r in rows})
+        def day(r): return datetime.fromisoformat(r['opened']).astimezone(timezone(timedelta(hours=5,minutes=30))).date().isoformat()
+        rows=[r for r in rows if (not group or r['group']==group) and (not subject or r['subject']==subject) and (not start or day(r)>=start) and (not end or day(r)<=end)]
+        return page(request,'reports.html',username=user.name,role='admin',stats=summarize(rows),subjects=by_subject(rows),groups=groups,subject_names=subjects,group=group,subject=subject,start=start,end=end)
+    @app.get('/admin/sessions')
+    def sessions_page(request:Request,user=Depends(admin),session=Depends(db)):
+        return admin_page(request,user,session,True)
     @app.post('/capture/sample', dependencies=[Depends(csrf)])
     async def validate_sample(request: Request, user=Depends(student)):
         if is_current(user.model): raise HTTPException(409, 'Already enrolled')
@@ -296,10 +323,10 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     def delete_enrollment(user=Depends(student),session=Depends(db)):
         user.model=None; session.commit(); return redirect('/capture')
     @app.get('/admin')
-    def admin_page(request: Request,user=Depends(admin),session=Depends(db)):
+    def admin_page(request: Request,user=Depends(admin),session=Depends(db), sessions_only:bool=False):
         sessions = session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all()
         students = session.scalars(select(User).where(User.role=='student').order_by(User.name)).all()
-        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name, class_names={g.id:g.name for g in session.scalars(select(ClassGroup))}, subjects=session.scalars(select(Subject).order_by(Subject.name)).all(), timestamp=now(),open_count=sum(not r.closed_at and (not r.ends_at or r.ends_at>now()) for r in sessions))
+        return page(request,'admin.html',sessions=sessions,students=[profile(u) for u in students],username=user.name, role='admin', sessions_only=sessions_only, stats=summarize(report_rows(session,now())), class_names={g.id:g.name for g in session.scalars(select(ClassGroup))}, subjects=session.scalars(select(Subject).order_by(Subject.name)).all(), timestamp=now(),open_count=sum(not r.closed_at and (not r.ends_at or r.ends_at>now()) for r in sessions))
     @app.get('/admin/sessions/{session_id}/records')
     def admin_session_records(request: Request,session_id:int,user=Depends(admin),session=Depends(db)):
         row=session.get(AttendanceSession,session_id)

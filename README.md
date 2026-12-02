@@ -107,3 +107,15 @@ Rate limits remain per-process. No email service configuration is required.
 ### Guided camera capture (P7)
 
 Enable the camera to begin automatic capture. Enrollment validates each sample on the server before accepting it, and retains accepted samples in browser memory while retrying an invalid sample. The final three-sample submission repeats validation and checks embedding consistency; if that final check fails, capture starts over. Attendance verification stops the camera on success. Stop the camera at any time; automatic retries are bounded to eight attempts per activation, and rate limits still apply. Capture feedback is sampled, not continuous video inference. No liveness detection is claimed: photos and screen replays remain a risk. No new schema or dependencies are required.
+
+### Attendance analytics (P8)
+
+Students can view searchable session history and subject-wise attendance at
+`/attendance/history`. Administrators can manage sessions at `/admin/sessions`
+and filter aggregate reports at `/admin/reports` by class, subject and local date.
+Rates count present and late records divided by present, late and absent records
+from finalized roster-based sessions. Excused, pending and legacy unknown-roster
+sessions do not affect the rate. No eligible records display an em dash rather
+than zero percent. The student camera page polls for eligible unmarked sessions
+every 10 seconds while visible. Camera permission remains an explicit user action.
+Displayed report and session timestamps use IST; stored timestamps remain unchanged.

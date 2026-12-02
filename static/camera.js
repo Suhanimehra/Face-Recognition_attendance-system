@@ -9,6 +9,7 @@ const progress = document.querySelector('#sample-progress');
 const sessionChoice = document.querySelector('#session-choice');
 const enroll = main.dataset.mode === 'enroll';
 const images = [];
+let starting = false;
 let stream, timer, busy = false, generation = 0, attempts = 0;
 function stop() {
   generation++;
@@ -34,6 +35,7 @@ pause.addEventListener('click', () => { stop(); status.textContent = 'Camera sto
 start.addEventListener('click', async () => {
   stop();
   const run = generation;
+  starting = true;
   start.disabled = true;
   attempts = 0;
   try {
@@ -47,7 +49,7 @@ start.addEventListener('click', async () => {
     pause.disabled = false;
     status.textContent = 'Center your face and hold still. Capture starts automatically.';
     schedule();
-  } catch { stop(); status.textContent = 'Camera unavailable. Use localhost or HTTPS and allow permission.'; }
+  } catch { stop(); status.textContent = 'Camera unavailable. Use localhost or HTTPS and allow permission.'; } finally { starting = false; }
 });
 async function records() {
   const list = document.querySelector('#records');
@@ -56,7 +58,7 @@ async function records() {
   if (!response.ok) throw Error('Could not load attendance records.');
   list.replaceChildren(...(await response.json()).map(row => {
     const item = document.createElement('li');
-    item.textContent = `${row.Session || 'Attendance'} — ${row.Status || 'present'}${row.Time ? ' · ' + row.Time : ''}`;
+    item.textContent = `${row.Session || 'Attendance'} — ${row.Status || 'present'}${row.Time ? ' · ' + new Date(row.Time).toLocaleString('en-IN', {timeZone:'Asia/Kolkata'}) + ' IST' : ''}`;
     return item;
   }));
 }
@@ -111,6 +113,7 @@ async function tick() {
     start.disabled = true;
     status.textContent = result.created ? 'Attendance recorded.' : 'Already marked for this session.';
     await records();
+    await refreshSessions();
   } catch (error) {
     if (run !== generation) return;
     status.textContent = error.message;
@@ -129,3 +132,27 @@ async function tick() {
 }
 capture.addEventListener('click',tick);
 records().catch(() => { const list = document.querySelector('#records'); if (list) list.textContent = 'Unable to load records. Refresh to retry.'; });
+
+// Poll only while visible; keep the current selection and never restart the camera automatically.
+let refreshing = false;
+async function refreshSessions() {
+  if (enroll || !sessionChoice || document.hidden || refreshing) return;
+  refreshing = true;
+  const feedback = document.querySelector('#session-feedback');
+  try {
+    const response = await fetch('/attendance/live', {cache:'no-store'});
+    if (response.status === 401 || response.status === 403) { stop(); location.assign('/login'); return; }
+    if (!response.ok) throw Error('Unable to refresh sessions. Retrying…');
+    const {sessions} = await response.json();
+    const previous = main.dataset.session;
+    const next = sessions.some(s => String(s.id) === previous) ? previous : String(sessions[0]?.id || '');
+    if (previous !== next) { stop(); main.dataset.session = next; if (!status.textContent.startsWith('Attendance recorded') && !status.textContent.startsWith('Already marked')) status.textContent = next ? 'Enable camera for the selected session.' : 'Waiting for a session.'; }
+    sessionChoice.replaceChildren(...(sessions.length ? sessions.map(s => new Option(`${s.title} · ${s.subject} / ${s.class_name} · ${s.deadline}`, String(s.id))) : [new Option('No available sessions','')]));
+    sessionChoice.value = next;
+    sessionChoice.disabled = !next;
+    start.disabled = !next || !!stream || starting;
+    feedback.textContent = sessions.length ? `${sessions.length} available · updates automatically` : 'No eligible unmarked session. Updates automatically.';
+  } catch (error) { feedback.textContent = error.message; }
+  finally { refreshing = false; }
+}
+if (!enroll) { refreshSessions(); setInterval(refreshSessions, 10000); document.addEventListener('visibilitychange',refreshSessions); }
