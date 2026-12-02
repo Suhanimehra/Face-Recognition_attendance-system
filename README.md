@@ -77,7 +77,7 @@ Students can update their name and change their password while signed in. Enroll
 
 ## Computer vision
 
-The CPU inference pipeline uses YuNet detection and landmarks, validates framing, lighting and blur, aligns the face, extracts a normalized 128-dimensional SFace embedding, and compares cosine similarity with the encrypted enrollment centroid. Enrollment requires three consistent images. The application does not persist captured images. Inference concurrency is bounded; thresholds need calibration. No reliable liveness or presentation-attack detection is implemented.
+The CPU inference pipeline uses YuNet detection and landmarks, validates framing, lighting and blur, aligns the face, extracts a normalized 128-dimensional SFace embedding, and compares cosine similarity with the encrypted enrollment centroid. Enrollment requires three consistent images. The browser sends only the oval face-guide region, masking pixels outside the oval before upload. The application does not persist captured images. Inference concurrency is bounded; thresholds need calibration. No reliable liveness or presentation-attack detection is implemented.
 
 Download the two official OpenCV Zoo ONNX models with `python scripts/fetch_models.py`. They are excluded from Git. The downloader checks file sizes and ONNX parsing, but upstream URLs are not cryptographically pinned.
 

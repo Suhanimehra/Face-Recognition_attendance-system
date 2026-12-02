@@ -88,12 +88,14 @@ def _embedding(data):
             h, w = image.shape[:2]
             detector.setInputSize((w, h))
             _, faces = detector.detect(image)
-            if faces is None or len(faces) != 1:
-                raise VisionError('Exactly one clear face is required.')
+            if faces is None or len(faces) == 0:
+                raise VisionError('No clear face detected. Center your entire face in the capture area and improve lighting.')
+            if len(faces) > 1:
+                raise VisionError('Multiple faces detected. Only one face may be inside the capture area.')
             row = faces[0]
             x, y, bw, bh = row[:4]
             if min(bw, bh) < 80 or x < 0 or y < 0 or x+bw > w or y+bh > h:
-                raise VisionError('Move closer and keep your entire face inside the frame.')
+                raise VisionError('Keep your entire face inside the capture area. Adjust your distance from the camera.')
             roi = image[int(y):int(y+bh), int(x):int(x+bw)]
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             if not 45 <= float(gray.mean()) <= 215:

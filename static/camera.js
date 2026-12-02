@@ -1,6 +1,7 @@
 'use strict';
 const main = document.querySelector('main');
 const camera = document.querySelector('#camera');
+const faceGuide = document.querySelector('.face-guide');
 const status = document.querySelector('#status');
 const start = document.querySelector('#start');
 const capture = document.querySelector('#capture');
@@ -47,7 +48,7 @@ start.addEventListener('click', async () => {
     if (run !== generation) return;
     capture.disabled = false;
     pause.disabled = false;
-    status.textContent = 'Center your face and hold still. Capture starts automatically.';
+    status.textContent = 'Keep your entire face inside the oval and hold still. Capture starts automatically.';
     schedule();
   } catch { stop(); status.textContent = 'Camera unavailable. Use localhost or HTTPS and allow permission.'; } finally { starting = false; }
 });
@@ -82,10 +83,7 @@ async function tick() {
   let delay = 2200;
   try {
     if (!camera.videoWidth) throw Error('Camera not ready.');
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.min(camera.videoWidth,1280);
-    canvas.height = Math.round(canvas.width * camera.videoHeight / camera.videoWidth);
-    canvas.getContext('2d').drawImage(camera,0,0,canvas.width,canvas.height);
+    const canvas = captureFaceRegion(camera, faceGuide);
     const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',0.9));
     if (!blob || blob.size > 512000) throw Error('Image too large or capture failed.');
     if (run !== generation) return;

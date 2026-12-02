@@ -50,3 +50,21 @@ def test_inference_capacity(monkeypatch):
         vision._INFERENCE.release()
         vision._INFERENCE.release()
     assert vision.embedding(b'good') == b'good'
+
+
+@pytest.mark.parametrize('faces, message', [
+    (None, 'No clear face detected'),
+    (np.empty((0, 15)), 'No clear face detected'),
+    (np.zeros((2, 15)), 'Multiple faces detected'),
+])
+def test_face_count_feedback(monkeypatch, faces, message):
+    class Detector:
+        def setInputSize(self, size):
+            pass
+        def detect(self, image):
+            return 1, faces
+    monkeypatch.setattr(vision, '_models', lambda: (Detector(), None))
+    ok, image = vision.cv2.imencode('.jpg', np.full((240, 240, 3), 128, dtype=np.uint8))
+    assert ok
+    with pytest.raises(vision.VisionError, match=message):
+        vision.embedding(image.tobytes())

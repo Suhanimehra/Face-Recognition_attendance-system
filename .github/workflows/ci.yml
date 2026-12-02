@@ -14,5 +14,5 @@ jobs:
       - run: python -m pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pip check
       - run: python -m compileall -q backend evaluation migrations scripts vision.py app.py
-      - run: node --check static/camera.js && node --check static/workspace.js
+      - run: node --check static/camera.js && node --check static/workspace.js && node --test tests/camera_region.test.cjs
       - run: python -m pytest -q
