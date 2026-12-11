@@ -9,8 +9,8 @@ from .accounts import revoke, audit
 
 
 def reset_admin(session, enrollment, password):
-    if not 12 <= len(password) <= 128:
-        raise ValueError('Password must contain 12–128 characters.')
+    if not 8 <= len(password) <= 128:
+        raise ValueError('Password must contain 8–128 characters.')
     admin = session.scalar(select(User).where(User.enrollment == enrollment.strip().upper(), User.role == 'admin').with_for_update())
     if not admin:
         raise ValueError('Administrator not found.')
