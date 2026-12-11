@@ -141,6 +141,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
         if request.url.path not in ('/docs', '/redoc', '/docs/oauth2-redirect'): response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+        if request.url.path in ('/capture', '/attendance'):
+            response.headers['Content-Security-Policy'] = response.headers['Content-Security-Policy'].replace("script-src 'self'", "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net").replace("style-src 'self'", "connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com; style-src 'self'")
         response.headers['Permissions-Policy'] = 'camera=(self), microphone=(), geolocation=()'
         if secure:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'
