@@ -9,8 +9,8 @@ Presence is a consent-based, full-stack computer vision portfolio project for ma
 - Administrator and student roles, Argon2 password hashing, signed session cookies, CSRF protection, JWT access tokens and rotating refresh tokens.
 - Immediate student registration; passwords of 8 to 128 characters, profile and password changes, administrator-assisted recovery and account deactivation. No email verification, approval or public forgot-password flow.
 - Class and subject management, student membership, simultaneous attendance sessions, duration and late cutoffs, immutable session roster snapshots and audited attendance corrections.
-- Browser camera with automatic capture, individual sample feedback and account-scoped face verification.
-- Encrypted facial embeddings, deletion and re-enrollment controls.
+- Browser camera with user-controlled capture, individual sample feedback and account-scoped face verification.
+- Encrypted facial embeddings with administrator-managed resets and re-enrollment. Students can request biometric removal from the administrator.
 - Attendance dashboards, subject-wise percentages, IST history, filters, CSV export and polling for eligible open sessions.
 
 ## Architecture
@@ -121,4 +121,4 @@ Create an administrator locally against the hosted database if none exists. No p
 
 ### Live camera guidance
 
-Enrollment and attendance use browser-side MediaPipe Face Landmarker (Tasks Vision 0.10.21) to draw facial landmarks and guide positioning. One second of stable positioning starts a three-second countdown; movement or loss of the face restarts it. If tracking cannot load, a three-second delay precedes manual capture. The existing oval crop and server-side YuNet/SFace verification remain unchanged. The browser downloads the pinned SDK/WASM from jsDelivr and the versioned model from Google storage; live frames are processed locally and only captured samples are submitted to Presence. Internet access to these asset hosts is required for live tracking. This is guidance, not liveness or spoof protection.
+Enrollment and attendance use browser-side MediaPipe Face Landmarker (Tasks Vision 0.10.21) to draw facial landmarks and guide positioning. One second of stable positioning enables the Capture or Verify button. Movement or loss of the face disables it. Each sample requires an explicit click. If tracking cannot load, capture stays disabled until the camera is restarted with tracking available. The existing oval crop and server-side YuNet/SFace verification remain unchanged. The browser downloads the pinned SDK/WASM from jsDelivr and the versioned model from Google storage; live frames are processed locally and only captured samples are submitted to Presence. Internet access to these asset hosts is required for live tracking. This is guidance, not liveness or spoof protection.

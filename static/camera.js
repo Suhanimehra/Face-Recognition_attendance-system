@@ -19,20 +19,13 @@ function resetGuidance() {
   countdown.hidden = true; mesh.getContext('2d').clearRect(0,0,mesh.width,mesh.height);
   faceGuide.classList.remove('tracking-ready'); capture.disabled = true;
 }
-function manualCountdown(run) {
-  const begin = performance.now();
-  function update() {
-    if (run !== generation || !stream) return;
-    const remaining = 3000 - (performance.now()-begin);
-    if (remaining <= 0) { countdown.hidden=true; ready=true; capture.disabled=false; status.textContent='Live tracking unavailable. Center your face and select capture.'; return; }
-    countdown.hidden=false; countdown.textContent=Math.ceil(remaining/1000);
-    trackingTimer=setTimeout(update,100);
-  }
-  update();
+function trackingUnavailable() {
+  resetGuidance();
+  status.textContent = 'Face tracking unavailable. Stop the camera and try again when connected.';
 }
 function guideCapture(run) {
   if (run !== generation || !stream || busy) return;
-  if (fallback) { manualCountdown(run); return; }
+  if (fallback) { trackingUnavailable(); return; }
   try {
     if (camera.readyState >= 2 && camera.currentTime !== lastVideoTime) {
       lastVideoTime=camera.currentTime;
@@ -44,15 +37,17 @@ function guideCapture(run) {
       if (!result.points) { resetGuidance(); status.textContent=result.message; }
       else {
         drawFaceMesh(mesh,camera,result.points,tracker.edges);
-        if (!stablePosition(anchor,result.position)) { anchor=result.position; stableSince=now; }
+        if (!stablePosition(anchor,result.position)) { anchor=result.position; stableSince=now; ready=false; capture.disabled=true; }
         const elapsed=now-stableSince;
-        faceGuide.classList.toggle('tracking-ready',elapsed>=1000);
-        if(elapsed<1000){countdown.hidden=true;status.textContent='Hold your face steady.';}
-        else { countdown.hidden=false; countdown.textContent=Math.max(1,Math.ceil((4000-elapsed)/1000)); status.textContent='Hold still — capturing shortly.'; }
-        if(elapsed>=4000){ready=true; countdown.hidden=true; tick(); return;}
+        ready = elapsed >= 1000;
+        capture.disabled = !ready;
+        faceGuide.classList.toggle('tracking-ready', ready);
+        countdown.hidden = true;
+        status.textContent = ready ? (enroll ? 'Face ready. Select Capture now.' : 'Face ready. Select Verify now.') : 'Hold your face steady.';
       }
     }
-  } catch { resetGuidance(); fallback=true; status.textContent='Live tracking unavailable. Preparing manual capture…'; manualCountdown(run); return; }
+  } catch { fallback=true; trackingUnavailable(); return; }
+  if (performance.now()-lastTrackedAt>750) { resetGuidance(); status.textContent="Waiting for a fresh camera frame…"; }
   trackingTimer=setTimeout(()=>guideCapture(run),125);
 }
 let stream, busy = false, generation = 0, attempts = 0;
@@ -89,7 +84,7 @@ start.addEventListener('click', async () => {
     if (run !== generation) return;
     pause.disabled = false;
     status.textContent = 'Loading live facial tracking…';
-    fallback = false; lastVideoTime = -1;
+    fallback = false; lastVideoTime = -1; lastTrackedAt = 0;
     let timeout;
     try { const loaded = await Promise.race([loadFaceTracker(),new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Tracking load timeout')),12000);})]); if (run !== generation) return; tracker=loaded; }
     catch { if (run !== generation) return; fallback=true; }
@@ -120,7 +115,13 @@ async function send(path, form) {
   return result;
 }
 async function tick() {
-  if (!stream || !ready || busy) return;
+  if (!stream || !ready || busy || performance.now()-lastTrackedAt>750) return;
+  // Revalidate the actual frame at the moment of the explicit click.
+  try {
+    const region=faceGuideRegion(camera.videoWidth,camera.videoHeight,camera.getBoundingClientRect(),faceGuide.getBoundingClientRect());
+    const result=assessFace(tracker.model.detectForVideo(camera,performance.now()).faceLandmarks,region,camera.videoWidth,camera.videoHeight);
+    if (!result.points || !stablePosition(anchor,result.position)) { resetGuidance(); status.textContent=result.message || "Hold your face steady."; guideCapture(generation); return; }
+  } catch { fallback=true; trackingUnavailable(); return; }
   resetGuidance();
   busy = true;
   capture.disabled = true;
@@ -141,7 +142,7 @@ async function tick() {
       if (run !== generation) return;
       images.push(blob);
       showProgress();
-      if (images.length < 3) { status.textContent = `${images.length}/3 accepted. Slightly adjust your head and hold still.`; return; }
+      if (images.length < 3) { status.textContent = `${images.length}/3 accepted. Adjust your head, then select Capture now again.`; return; }
       const batch = new FormData();
       images.forEach(image => batch.append('images',image,'face.jpg'));
       try { await send('/save_image',batch); }

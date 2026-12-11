@@ -78,7 +78,9 @@ def test_enrollment_and_session_attendance(client, monkeypatch):
     assert len(client.get(f'/api/v1/admin/sessions/{sid}/attendance',headers=admin).json())==1
     client.post(f'/api/v1/admin/sessions/{sid}/close',headers=admin,json={})
     assert mark().status_code==409
-    assert client.post('/delete_enrollment',data={'csrf_token':token},follow_redirects=False).status_code==303
+    assert 'Delete facial model' not in client.get('/attendance').text
+    assert client.post('/delete_enrollment',data={'csrf_token':token},follow_redirects=False).status_code==404
+    assert client.get('/api/v1/me',headers=bearer(auth(client))).json()['enrolled'] is True
     assert mark().status_code==409
 
 def test_admin_browser(client):
@@ -124,8 +126,9 @@ def test_react_bearer_workflow(client, monkeypatch):
     assert mark().json()['created'] is True
     assert mark().json()['created'] is False
     assert client.get('/api/v1/student/overview', headers=student).json()['records'][0]['title'] == 'React'
-    assert client.delete('/api/v1/student/enrollment', headers=student).status_code == 200
-    assert mark().status_code == 409
+    assert client.delete('/api/v1/student/enrollment', headers=student).status_code == 405
+    assert client.get('/api/v1/me',headers=student).json()['enrolled'] is True
+    assert mark().json()['created'] is False
 
 
 def test_server_rendered_workspace(client):
