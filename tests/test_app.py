@@ -307,7 +307,7 @@ def test_registration_feedback_preserves_nonsecret_fields(client):
     data={**DATA,'consent':'yes','csrf_token':csrf(client),'password':'short'}
     result=client.post('/register',data=data)
     assert result.status_code==400
-    assert 'Password must contain 12' in result.text
+    assert 'Password must contain 8' in result.text
     assert 'value="DEMO01"' in result.text
     assert 'value="short"' not in result.text
     assert client.post('/api/v1/auth/register',json=DATA).status_code==201

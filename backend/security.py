@@ -13,7 +13,7 @@ def password_hash(password):
     return hasher.hash(password)
 
 def valid_password(encoded, password):
-    if not 12 <= len(password) <= 128:
+    if not 8 <= len(password) <= 128:
         return False
     try:
         return hasher.verify(encoded, password)

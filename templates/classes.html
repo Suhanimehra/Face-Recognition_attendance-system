@@ -13,7 +13,16 @@
       <button class="btn">Create class</button>
     </form>
   </section>
-  {% for g in groups %}
+  <section class="card">
+    <h2>Choose class</h2>
+    <form method="get" action="/admin/classes" class="actions class-picker">
+      <label class="grow">Class<select name="class_id" data-auto-submit>
+        <option value="" disabled {% if not selected %}selected{% endif %}>Select a class</option>
+        {% for group in groups %}<option value="{{ group.id }}" {% if selected and selected.id == group.id %}selected{% endif %}>{{ group.name }}</option>{% endfor %}
+      </select></label><button class="secondary">View class</button>
+    </form>
+  </section>
+  {% if selected %}{% set g=selected %}
   <section class="card">
     <h2>{{ g.name }}</h2>
     <details><summary>Edit or delete class</summary>
@@ -22,11 +31,14 @@
         <label class="grow">Class name<input name="name" value="{{ g.name }}" required maxlength="200"></label>
         <button class="secondary">Save changes</button>
       </form>
-      <form method="post" action="/admin/classes/{{ g.id }}/delete" class="actions" data-confirm="Delete this class, its subjects and memberships? Student accounts will remain.">
+      <form method="post" action="/admin/classes/{{ g.id }}/delete" class="stack class-delete" data-confirm="Delete this class and its associated data? Student accounts will remain.">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button class="danger">Delete class</button>
+        {% if history_count %}<p class="notice registration-error">This class has {{ history_count }} attendance session(s). Deleting it permanently removes those sessions, marks, rosters and attendance audit records. Student accounts and other classes are retained.</p>
+        <label>Administrator password<input type="password" name="admin_password" required autocomplete="current-password" maxlength="128"></label>
+        <label>Type DELETE to confirm<input name="confirmation" required pattern="DELETE" autocomplete="off"></label>{% endif %}
+        <button class="danger">Delete class{% if history_count %} and its attendance history{% endif %}</button>
       </form>
-      <p class="muted">Classes and subjects with attendance history cannot be deleted.</p>
+      <p class="muted">Classes without attendance history can be deleted directly. Subjects with attendance history remain protected.</p>
     </details>
     <hr>
     <h3>Subjects</h3>
@@ -55,6 +67,6 @@
       {% for u in students %}<tr><td>{{ u.name }}</td><td>{{ u.enrollment }}</td><td><form method="post" action="/admin/classes/{{ g.id }}/members"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="user_id" value="{{ u.id }}"><button class="secondary" name="action" value="{{ 'remove' if (g.id,u.id) in members else 'add' }}">{{ 'Remove' if (g.id,u.id) in members else 'Assign' }}</button></form></td></tr>{% else %}<tr><td colspan="3">No registered students.</td></tr>{% endfor %}
     </tbody></table></div>
   </section>
-  {% else %}<p>No classes yet.</p>{% endfor %}
+  {% else %}<p>Select or create a class to view its details.</p>{% endif %}
 </main>
 {% endblock %}

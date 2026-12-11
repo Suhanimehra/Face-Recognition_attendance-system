@@ -153,7 +153,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if request.method == 'POST' and exc.status_code in (400, 404, 409):
             if path == '/admin/classes' or path.startswith('/admin/classes/'):
                 request.session['message'] = str(exc.detail)
-                return redirect('/admin/classes')
+                parts = path.split('/')
+                return redirect('/admin/classes' + ('?class_id=' + parts[3] if len(parts)>3 and parts[3].isdigit() else ''))
             if path.startswith('/admin/sessions/') and '/records/' in path:
                 request.session['message'] = str(exc.detail)
                 return redirect(path.rsplit('/',1)[0])
@@ -182,7 +183,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             user = await run_in_threadpool(register_account, session, data)
         except ValidationError as exc:
             fields = {str(e['loc'][0]) for e in exc.errors() if e['loc']}
-            message = ('Password must contain 12–128 characters.' if 'password' in fields else
+            message = ('Password must contain 8–128 characters.' if 'password' in fields else
                        'Check the required fields: ' + ', '.join(sorted(fields)) + '.')
             response = page(request, 'register.html', values=values, registration_error=message)
             response.status_code = 400
@@ -350,8 +351,13 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         session.add_all(SessionMember(session_id=row.id,user_id=uid) for uid in ids)
         session.commit(); return row
     @app.get('/admin/classes')
-    def classes(request:Request,user=Depends(admin),session=Depends(db)):
-        return page(request,'classes.html',username=user.name,groups=session.scalars(select(ClassGroup).order_by(ClassGroup.name)).all(),subjects=session.scalars(select(Subject)).all(),members={(m.class_id,m.user_id) for m in session.scalars(select(ClassMember))},students=session.scalars(select(User).where(User.role=='student').order_by(User.name)).all())
+    def classes(request:Request,class_id:int|None=None,user=Depends(admin),session=Depends(db)):
+        groups=session.scalars(select(ClassGroup).order_by(ClassGroup.name)).all()
+        selected=next((g for g in groups if g.id==class_id),None) if class_id is not None else (groups[0] if groups else None)
+        subjects=session.scalars(select(Subject).where(Subject.class_id==selected.id).order_by(Subject.name)).all() if selected else []
+        members={(m.class_id,m.user_id) for m in session.scalars(select(ClassMember).where(ClassMember.class_id==selected.id))} if selected else set()
+        history_count=session.scalar(select(func.count(AttendanceSession.id)).where(AttendanceSession.subject_id.in_([s.id for s in subjects]))) if subjects else 0
+        return page(request,'classes.html',username=user.name,groups=groups,selected=selected,subjects=subjects,members=members,history_count=history_count,students=session.scalars(select(User).where(User.role=='student').order_by(User.name)).all() if selected else [])
     def clean_name(value):
         value=str(value).strip()
         if not value or len(value)>200: raise HTTPException(400,'Invalid name')
@@ -361,11 +367,12 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         except IntegrityError: session.rollback(); raise HTTPException(409,message)
     @app.post('/admin/classes',dependencies=[Depends(csrf)])
     async def add_class(request:Request,user=Depends(admin),session=Depends(db)):
-        session.add(ClassGroup(name=clean_name((await request.form()).get('name','')))); commit_unique(session, 'A class with this name already exists.'); return redirect('/admin/classes')
+        group=ClassGroup(name=clean_name((await request.form()).get('name','')))
+        session.add(group); commit_unique(session, 'A class with this name already exists.'); return redirect(f'/admin/classes?class_id={group.id}')
     @app.post('/admin/classes/{class_id}/subjects',dependencies=[Depends(csrf)])
     async def add_subject(class_id:int,request:Request,user=Depends(admin),session=Depends(db)):
         if not session.get(ClassGroup,class_id): raise HTTPException(404,'Class not found')
-        session.add(Subject(class_id=class_id,name=clean_name((await request.form()).get('name','')))); commit_unique(session, 'A subject with this name already exists in this class.'); return redirect('/admin/classes')
+        session.add(Subject(class_id=class_id,name=clean_name((await request.form()).get('name','')))); commit_unique(session, 'A subject with this name already exists in this class.'); return redirect(f'/admin/classes?class_id={class_id}')
     def get_class(session, class_id):
         group = session.get(ClassGroup, class_id, with_for_update=True)
         if not group: raise HTTPException(404, 'Class not found.')
@@ -381,7 +388,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         group.name = clean_name((await request.form()).get('name',''))
         commit_unique(session, 'A class with this name already exists.')
         request.session['message'] = 'Class updated.'
-        return redirect('/admin/classes')
+        return redirect(f'/admin/classes?class_id={class_id}')
     @app.post('/admin/classes/{class_id}/subjects/{subject_id}/edit', dependencies=[Depends(csrf)])
     async def edit_subject(class_id:int, subject_id:int, request:Request, user=Depends(admin), session=Depends(db)):
         get_class(session, class_id)
@@ -389,7 +396,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         subject.name = clean_name((await request.form()).get('name',''))
         commit_unique(session, 'A subject with this name already exists in this class.')
         request.session['message'] = 'Subject updated.'
-        return redirect('/admin/classes')
+        return redirect(f'/admin/classes?class_id={class_id}')
     @app.post('/admin/classes/{class_id}/subjects/{subject_id}/delete', dependencies=[Depends(csrf)])
     def delete_subject(class_id:int, subject_id:int, request:Request, user=Depends(admin), session=Depends(db)):
         get_class(session, class_id)
@@ -399,25 +406,33 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         session.delete(subject)
         commit_unique(session, 'Cannot delete this subject because it is in use.')
         request.session['message'] = 'Subject deleted.'
-        return redirect('/admin/classes')
+        return redirect(f'/admin/classes?class_id={class_id}')
     @app.post('/admin/classes/{class_id}/delete', dependencies=[Depends(csrf)])
-    def delete_class(class_id:int, request:Request, user=Depends(admin), session=Depends(db)):
-        group = get_class(session, class_id)
-        subjects = session.scalars(select(Subject).where(Subject.class_id == class_id).with_for_update()).all()
-        if subjects and session.scalar(select(AttendanceSession.id).where(AttendanceSession.subject_id.in_([s.id for s in subjects])).limit(1)) is not None:
-            raise HTTPException(409, 'Cannot delete this class: its subjects have attendance sessions.')
-        for member in session.scalars(select(ClassMember).where(ClassMember.class_id == class_id)):
-            session.delete(member)
-        for subject in subjects:
-            session.delete(subject)
+    async def delete_class(class_id:int, request:Request, user=Depends(admin), session=Depends(db)):
+        form=await request.form()
+        group=get_class(session,class_id)
+        subjects=session.scalars(select(Subject).where(Subject.class_id==class_id).with_for_update()).all()
+        subject_ids=[s.id for s in subjects]
+        session_ids=session.scalars(select(AttendanceSession.id).where(AttendanceSession.subject_id.in_(subject_ids)).with_for_update()).all() if subject_ids else []
+        if session_ids:
+            if form.get('confirmation')!='DELETE':
+                raise HTTPException(409,'Cannot delete this class without confirming deletion of its attendance history. Type DELETE and enter your administrator password.')
+            if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('admin_password',''))):
+                raise HTTPException(400,'Incorrect administrator password.')
         try:
-            session.flush()
+            # Delete dependent rows in foreign-key order, in one transaction.
+            if session_ids:
+                for table in (AttendanceAudit,Attendance,SessionMember):
+                    session.execute(delete(table).where(table.session_id.in_(session_ids)))
+                session.execute(delete(AttendanceSession).where(AttendanceSession.id.in_(session_ids)))
+            session.execute(delete(ClassMember).where(ClassMember.class_id==class_id))
+            session.execute(delete(Subject).where(Subject.class_id==class_id))
             session.delete(group)
             session.commit()
         except IntegrityError:
             session.rollback()
-            raise HTTPException(409, 'Cannot delete this class because it is in use.')
-        request.session['message'] = 'Class deleted. Student accounts were retained.'
+            raise HTTPException(409,'Cannot delete this class because related records changed. Refresh and retry.')
+        request.session['message']='Class deleted. Student accounts were retained.'
         return redirect('/admin/classes')
     @app.post('/admin/classes/{class_id}/members',dependencies=[Depends(csrf)])
     async def set_member(class_id:int,request:Request,user=Depends(admin),session=Depends(db)):
@@ -431,7 +446,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if action=='add' and not member: session.add(ClassMember(class_id=class_id,user_id=uid))
         elif action=='remove' and member: session.delete(member)
         elif action not in ('add','remove'): raise HTTPException(400,'Invalid action')
-        commit_unique(session); return redirect('/admin/classes')
+        commit_unique(session); return redirect(f'/admin/classes?class_id={class_id}')
     @app.post('/admin/sessions/{session_id}/records/{student_id}',dependencies=[Depends(csrf)])
     async def correct_record(session_id:int,student_id:int,request:Request,user=Depends(admin),session=Depends(db)):
         row=session.get(AttendanceSession,session_id,with_for_update=True)
@@ -523,8 +538,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         previous_version=user.auth_version
         user=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
         if not user or not allowed(user) or user.auth_version!=previous_version: raise HTTPException(401,'Sign in again')
-        if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('current_password',''))) or not 12<=len(new)<=128 or new!=form.get('confirm'):
-            request.session['message']='Check current password and matching new passwords (12–128 characters).'; return redirect('/profile')
+        if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('current_password',''))) or not 8<=len(new)<=128 or new!=form.get('confirm'):
+            request.session['message']='Check current password and matching new passwords (8–128 characters).'; return redirect('/profile')
         user.password_hash=await run_in_threadpool(password_hash,new); revoke(session,user); audit(session,user,user,'password_changed'); session.commit()
         request.session.clear(); request.session['message']='Password changed. Sign in again.'; return redirect('/login')
     @app.get('/admin/students')
@@ -590,8 +605,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             new = str(form.get('password',''))
             if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('admin_password',''))):
                 request.session['message']='Incorrect administrator password.'; return redirect(f'/admin/students/{uid}')
-            if not 12<=len(new)<=128 or new!=form.get('confirm'):
-                request.session['message']='Passwords must match and contain 12–128 characters.'; return redirect(f'/admin/students/{uid}')
+            if not 8<=len(new)<=128 or new!=form.get('confirm'):
+                request.session['message']='Passwords must match and contain 8–128 characters.'; return redirect(f'/admin/students/{uid}')
             target.password_hash=await run_in_threadpool(password_hash,new)
             revoke(session,target)
         elif action=='deactivate': target.active=False; revoke(session,target)

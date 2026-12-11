@@ -7,7 +7,7 @@ Presence is a consent-based, full-stack computer vision portfolio project for ma
 ## Features
 
 - Administrator and student roles, Argon2 password hashing, signed session cookies, CSRF protection, JWT access tokens and rotating refresh tokens.
-- Immediate student registration; profile and password changes, administrator-assisted recovery and account deactivation. No email verification, approval or public forgot-password flow.
+- Immediate student registration; passwords of 8 to 128 characters, profile and password changes, administrator-assisted recovery and account deactivation. No email verification, approval or public forgot-password flow.
 - Class and subject management, student membership, simultaneous attendance sessions, duration and late cutoffs, immutable session roster snapshots and audited attendance corrections.
 - Browser camera with automatic capture, individual sample feedback and account-scoped face verification.
 - Encrypted facial embeddings, deletion and re-enrollment controls.
@@ -70,9 +70,9 @@ The migration head is `0007`. Back up an existing database before upgrading; thi
 
 ## Using Presence
 
-Administrators create classes and subjects, assign students, then open sessions with a duration and late cutoff. Students select an eligible session, explicitly enable their camera and verify attendance. Rosters are fixed at session creation. Present and late count toward attendance; excused, pending and unknown historical rosters are excluded. Expired sessions reject new marks. Manual corrections require a reason. Historical records remain available when accounts are deactivated.
+Administrators create classes and subjects, assign students, then open sessions with a duration and late cutoff. Students select an eligible session, explicitly enable their camera and verify attendance. Rosters are fixed at session creation. Present and late count toward attendance; excused, pending and unknown historical rosters are excluded. Expired sessions reject new marks. Manual corrections require a reason. Historical records remain available when accounts are deactivated. The class selector displays one class at a time; deleting a class with attendance history requires the administrator password and typed DELETE confirmation and permanently removes that class's sessions, records, rosters and attendance audit entries. Student accounts and other classes are preserved. Use deactivation or retain the class if historical reporting is needed.
 
-Students can update their name and change their password while signed in. Enrollment number and email are read-only. For forgotten passwords, an administrator verifies the student's identity and confirms their own password before resetting the student's password. A trusted operator can recover an administrator account with `python -m backend.reset_admin_password`.
+The student directory has one Manage button per account; its detail page contains profile edits, activation, face reset, session revocation, password reset, attendance history, clear marks and permanent deletion. Students can update their name and change their password while signed in. Enrollment number and email are read-only. For forgotten passwords, an administrator verifies the student's identity and confirms their own password before resetting the student's password. A trusted operator can recover an administrator account with `python -m backend.reset_admin_password`.
 
 ## Computer vision
 

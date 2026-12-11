@@ -130,7 +130,8 @@ def test_admin_clear_and_delete_student(setup):
         db.commit()
     admin_login(c)
     path=f'/admin/students/{uid}'
-    assert 'Delete / clear' in c.get('/admin/students').text
+    assert 'Delete / clear' not in c.get('/admin/students').text
+    assert 'Manage' in c.get('/admin/students').text
     assert 'Clear attendance marks' in c.get(path).text
     def post(action, word, **extra):
         return c.post(path,data={'action':action,'confirmation':word,'admin_password':DATA['password'],'csrf_token':csrf(c),**extra},follow_redirects=False)
@@ -155,3 +156,52 @@ def test_admin_clear_and_delete_student(setup):
         assert db.get(AttendanceSession,sid) is not None
     assert c.post('/api/v1/auth/register',json=DATA).status_code==201
     assert c.get('/api/v1/me',headers=bearer(tokens)).status_code==401
+
+
+def test_eight_character_password_lifecycle(setup):
+    c, engine = setup
+    assert c.post('/api/v1/auth/register', json={**DATA, 'password':'seven77'}).status_code == 422
+    short = 'Eight123'
+    uid = c.post('/api/v1/auth/register', json={**DATA, 'password':short}).json()['id']
+    assert c.post('/api/v1/auth/login', json={'enrollment':DATA['enrollment'],'password':short}).status_code == 200
+    assert c.post('/verify_user',data={'csrf_token':csrf(c),'enrollment':DATA['enrollment'],'password':short},follow_redirects=False).headers['location']=='/capture'
+    assert c.post('/profile/password',data={'csrf_token':csrf(c),'current_password':short,'password':'Newpass8','confirm':'Newpass8'},follow_redirects=False).headers['location']=='/login'
+    assert c.post('/api/v1/auth/login', json={'enrollment':DATA['enrollment'],'password':'Newpass8'}).status_code == 200
+    admin_login(c)
+    assert c.post(f'/admin/students/{uid}',data={'csrf_token':csrf(c),'action':'reset_password','admin_password':DATA['password'],'password':'Reset888','confirm':'Reset888'},follow_redirects=False).status_code==303
+    assert c.post('/api/v1/auth/login',json={'enrollment':DATA['enrollment'],'password':'Reset888'}).status_code==200
+
+
+def test_selected_class_and_confirmed_history_deletion(setup):
+    from backend.database import Attendance, AttendanceSession, SessionMember, ClassGroup, ClassMember, Subject, AttendanceAudit
+    c, engine = setup
+    uid = c.post('/api/v1/auth/register', json=DATA).json()['id']
+    with Session(engine) as db:
+        admin_id = db.scalar(select(User.id).where(User.role=='admin'))
+        groups = [ClassGroup(name='Alpha'), ClassGroup(name='Beta')]
+        db.add_all(groups); db.flush()
+        subjects = [Subject(class_id=g.id,name='Subject '+g.name) for g in groups]
+        db.add_all(subjects); db.flush()
+        rows = [AttendanceSession(title='Lecture '+g.name,subject_id=s.id,opened_at='2026-01-01T00:00:00+00:00',closed_at='2026-01-01T01:00:00+00:00',roster_locked=True) for g,s in zip(groups,subjects)]
+        db.add_all(rows); db.flush()
+        for g,r in zip(groups,rows):
+            db.add_all([ClassMember(class_id=g.id,user_id=uid),SessionMember(session_id=r.id,user_id=uid),Attendance(session_id=r.id,user_id=uid,marked_at=r.opened_at),AttendanceAudit(session_id=r.id,user_id=uid,admin_id=admin_id,previous='absent',status='present',reason='test',changed_at=r.opened_at)])
+        ids=[g.id for g in groups]; sids=[r.id for r in rows]; subject_ids=[s.id for s in subjects]; db.commit()
+    admin_login(c)
+    page=c.get(f'/admin/classes?class_id={ids[1]}').text
+    assert 'Subject Beta' in page and 'Subject Alpha' not in page
+    assert 'name="class_id"' in page and 'attendance history' in page
+    path=f'/admin/classes/{ids[0]}/delete'
+    def remove(**fields): return c.post(path,data={'csrf_token':csrf(c),**fields},follow_redirects=False)
+    assert 'Cannot delete this class' in c.get(remove().headers['location']).text
+    assert 'Incorrect administrator password' in c.get(remove(confirmation='DELETE',admin_password='wrong').headers['location']).text
+    assert remove(confirmation='DELETE',admin_password=DATA['password']).headers['location']=='/admin/classes'
+    with Session(engine) as db:
+        assert db.get(ClassGroup,ids[0]) is None and db.get(ClassGroup,ids[1]) is not None
+        assert db.get(User,uid) is not None
+        assert db.get(Subject,subject_ids[0]) is None and db.get(Subject,subject_ids[1]) is not None
+        assert db.get(AttendanceSession,sids[0]) is None and db.get(AttendanceSession,sids[1]) is not None
+        for table in (Attendance,AttendanceAudit,SessionMember):
+            assert db.scalar(select(table).where(table.session_id==sids[0])) is None
+            assert db.scalar(select(table).where(table.session_id==sids[1])) is not None
+        assert db.get(ClassMember,(ids[0],uid)) is None and db.get(ClassMember,(ids[1],uid)) is not None
