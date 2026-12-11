@@ -113,3 +113,45 @@ def test_public_recovery_removed(setup):
     c.post('/verify_user', data={'csrf_token':csrf(c),'enrollment':DATA['enrollment'],'password':DATA['password']})
     assert 'Generate recovery code' not in c.get('/profile').text
     assert c.post('/profile/recovery-code', data={'csrf_token':csrf(c)}).status_code == 404
+
+
+def test_admin_clear_and_delete_student(setup):
+    from backend.database import Attendance, AttendanceSession, SessionMember, ClassGroup, ClassMember, AttendanceAudit, RefreshToken
+    c, engine = setup
+    uid = c.post('/api/v1/auth/register', json=DATA).json()['id']
+    tokens = auth(c)
+    other = c.post('/api/v1/auth/register', json={**DATA, 'enrollment':'OTHER', 'email':'other@example.invalid'}).json()['id']
+    with Session(engine) as db:
+        group = ClassGroup(name='Batch'); db.add(group); db.flush()
+        row = AttendanceSession(title='Lecture', opened_at='2026-01-01T00:00:00+00:00', closed_at='2026-01-01T01:00:00+00:00', roster_locked=True)
+        db.add(row); db.flush(); sid = row.id
+        admin_id = db.scalar(select(User.id).where(User.role=='admin'))
+        db.add_all([ClassMember(class_id=group.id,user_id=uid), SessionMember(session_id=sid,user_id=uid,status='present'), SessionMember(session_id=sid,user_id=other), Attendance(session_id=sid,user_id=uid,marked_at=row.opened_at), Attendance(session_id=sid,user_id=other,marked_at=row.opened_at), AttendanceAudit(session_id=sid,user_id=uid,admin_id=admin_id,previous='absent',status='present',reason='test',changed_at=row.opened_at)])
+        db.commit()
+    admin_login(c)
+    path=f'/admin/students/{uid}'
+    assert 'Delete / clear' in c.get('/admin/students').text
+    assert 'Clear attendance marks' in c.get(path).text
+    def post(action, word, **extra):
+        return c.post(path,data={'action':action,'confirmation':word,'admin_password':DATA['password'],'csrf_token':csrf(c),**extra},follow_redirects=False)
+    assert post('delete_student','DELETE',csrf_token='wrong').status_code==403
+    assert c.post(path,data={'action':'delete_student','csrf_token':csrf(c)},headers=bearer(tokens)).status_code==403
+    assert post('delete_student','DELETE',admin_password='wrong').headers['location']==path
+    assert post('delete_student','wrong').headers['location']==path
+    assert post('clear_attendance','CLEAR',session_id=str(sid)).status_code==303
+    with Session(engine) as db:
+        assert db.get(User,uid) is not None
+        assert db.get(SessionMember,(sid,uid)).status is None
+        assert db.scalar(select(Attendance).where(Attendance.user_id==uid)) is None
+        assert db.scalar(select(AttendanceAudit).where(AttendanceAudit.user_id==uid)) is not None
+        assert db.scalar(select(Attendance).where(Attendance.user_id==other)) is not None
+    assert post('delete_student','DELETE').headers['location']=='/admin/students'
+    assert c.get('/api/v1/me',headers=bearer(tokens)).status_code==401
+    with Session(engine) as db:
+        assert db.get(User,uid) is None
+        assert db.get(User,other) is not None
+        for table in (Attendance, SessionMember, ClassMember, AttendanceAudit, AccountAudit, RefreshToken):
+            assert db.scalar(select(table).where(table.user_id==uid)) is None
+        assert db.get(AttendanceSession,sid) is not None
+    assert c.post('/api/v1/auth/register',json=DATA).status_code==201
+    assert c.get('/api/v1/me',headers=bearer(tokens)).status_code==401
