@@ -113,7 +113,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             raise HTTPException(400, 'Enter a valid email address.')
         if data.branch not in ('CSE','ECE','ME','CE') or data.year not in ('1','2','3','4'):
             raise HTTPException(400, 'Select a valid branch and academic year.')
-        user = User(name=data.name.strip(), enrollment=data.enrollment.strip().upper(), email=data.email.strip().lower(), branch=data.branch, year=data.year, password_hash=password_hash(data.password), consent_at=now(), role='student')
+        user = User(name=data.name.strip(), enrollment=data.enrollment.strip().upper(), email=data.email.strip().lower(), branch=data.branch, year=data.year, password_hash=password_hash(data.password), consent_at=now(), role='student', auth_version=secrets.randbelow(2**30)+1)
         session.add(user)
         try: session.commit()
         except IntegrityError:
@@ -141,6 +141,8 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         response = await call_next(request)
         response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store'})
         if request.url.path not in ('/docs', '/redoc', '/docs/oauth2-redirect'): response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+        if request.url.path in ('/capture', '/attendance'):
+            response.headers['Content-Security-Policy'] = response.headers['Content-Security-Policy'].replace("script-src 'self'", "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net").replace("style-src 'self'", "connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com; style-src 'self'")
         response.headers['Permissions-Policy'] = 'camera=(self), microphone=(), geolocation=()'
         if secure:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'
@@ -286,7 +288,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         if member and member.status: raise HTTPException(409,'Attendance has been manually resolved')
         version=user.auth_version
         refreshed=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
-        if not allowed(refreshed) or refreshed.auth_version != version or refreshed.model != model: raise HTTPException(409,'Enrollment changed')
+        if not refreshed or not allowed(refreshed) or refreshed.auth_version != version or refreshed.model != model: raise HTTPException(409,'Enrollment changed')
         if active.ends_at and active.ends_at <= now(): raise HTTPException(409,'Session has closed')
         session.add(Attendance(user_id=user.id,session_id=active.id,marked_at=now()))
         try: session.commit(); created=True
@@ -520,7 +522,7 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         form=await request.form(); new=str(form.get('password',''))
         previous_version=user.auth_version
         user=session.scalar(select(User).where(User.id==user.id).with_for_update().execution_options(populate_existing=True))
-        if not allowed(user) or user.auth_version!=previous_version: raise HTTPException(401,'Sign in again')
+        if not user or not allowed(user) or user.auth_version!=previous_version: raise HTTPException(401,'Sign in again')
         if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('current_password',''))) or not 12<=len(new)<=128 or new!=form.get('confirm'):
             request.session['message']='Check current password and matching new passwords (12–128 characters).'; return redirect('/profile')
         user.password_hash=await run_in_threadpool(password_hash,new); revoke(session,user); audit(session,user,user,'password_changed'); session.commit()
@@ -542,6 +544,43 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
         target=session.scalar(select(User).where(User.id==uid,User.role=='student').with_for_update())
         if not target: raise HTTPException(404,'Student not found')
         form=await request.form(); action=form.get('action')
+        if action in ('clear_attendance','delete_student'):
+            if not await run_in_threadpool(valid_password,user.password_hash,str(form.get('admin_password',''))):
+                request.session['message']='Incorrect administrator password.'; return redirect(f'/admin/students/{uid}')
+            if form.get('confirmation') != ('DELETE' if action=='delete_student' else 'CLEAR'):
+                request.session['message']='Type the confirmation word to proceed.'; return redirect(f'/admin/students/{uid}')
+            try:
+                marks = delete(Attendance).where(Attendance.user_id==uid)
+                if action=='clear_attendance':
+                    from sqlalchemy import update
+                    overrides = update(SessionMember).where(SessionMember.user_id==uid)
+                    selected = str(form.get('session_id','')).strip()
+                    if selected:
+                        try: sid = int(selected)
+                        except ValueError:
+                            request.session['message']='Invalid session.'; return redirect(f'/admin/students/{uid}')
+                        marks = marks.where(Attendance.session_id==sid)
+                        overrides = overrides.where(SessionMember.session_id==sid)
+                    session.execute(marks)
+                    session.execute(overrides.values(status=None))
+                    audit(session,target,user,action)
+                    session.commit()
+                    request.session['message']='Selected attendance marks cleared. Historical rosters remain; affected closed sessions now count as absent.'
+                    return redirect(f'/admin/students/{uid}')
+                session.execute(marks)
+                # Delete dependent personal records before deleting the student.
+                for table in (AttendanceAudit, AccountAudit, ClassMember, SessionMember, RefreshToken):
+                    session.execute(delete(table).where(table.user_id==uid))
+                session.execute(delete(AccountAudit).where(AccountAudit.actor_id==uid))
+                session.execute(delete(AttendanceAudit).where(AttendanceAudit.admin_id==uid))
+                session.delete(target)
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                request.session['message']='Unable to complete the operation because related records changed. Please retry.'
+                return redirect(f'/admin/students/{uid}')
+            request.session['message']='Student and associated records permanently deleted.'
+            return redirect('/admin/students')
         if action=='edit':
             name=str(form.get('name','')).strip(); branch=str(form.get('branch','')); year=str(form.get('year',''))
             if not 1<=len(name)<=200 or branch not in ('CSE','ECE','ME','CE') or year not in ('1','2','3','4'):

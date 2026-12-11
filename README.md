@@ -118,3 +118,7 @@ Create an administrator locally against the hosted database if none exists. No p
 - In-memory rate limits reset on restart and are not distributed.
 - Signed browser cookies are not individually revocable on logout; password changes and administrator session revocation invalidate credentials via account versioning.
 - Some routes remain coupled in the app factory; synchronous ORM operations in async handlers and reporting scalability need further work for institutional use.
+
+### Live camera guidance
+
+Enrollment and attendance use browser-side MediaPipe Face Landmarker (Tasks Vision 0.10.21) to draw facial landmarks and guide positioning. One second of stable positioning starts a three-second countdown; movement or loss of the face restarts it. If tracking cannot load, a three-second delay precedes manual capture. The existing oval crop and server-side YuNet/SFace verification remain unchanged. The browser downloads the pinned SDK/WASM from jsDelivr and the versioned model from Google storage; live frames are processed locally and only captured samples are submitted to Presence. Internet access to these asset hosts is required for live tracking. This is guidance, not liveness or spoof protection.

@@ -11,20 +11,61 @@ const sessionChoice = document.querySelector('#session-choice');
 const enroll = main.dataset.mode === 'enroll';
 const images = [];
 let starting = false;
-let stream, timer, busy = false, generation = 0, attempts = 0;
+const mesh = document.querySelector('#face-mesh');
+const countdown = document.querySelector('#capture-countdown');
+let trackingTimer, tracker, anchor, stableSince, fallback = false, ready = false, lastVideoTime = -1, lastTrackedAt = 0;
+function resetGuidance() {
+  clearTimeout(trackingTimer); anchor = null; stableSince = 0; ready = false;
+  countdown.hidden = true; mesh.getContext('2d').clearRect(0,0,mesh.width,mesh.height);
+  faceGuide.classList.remove('tracking-ready'); capture.disabled = true;
+}
+function manualCountdown(run) {
+  const begin = performance.now();
+  function update() {
+    if (run !== generation || !stream) return;
+    const remaining = 3000 - (performance.now()-begin);
+    if (remaining <= 0) { countdown.hidden=true; ready=true; capture.disabled=false; status.textContent='Live tracking unavailable. Center your face and select capture.'; return; }
+    countdown.hidden=false; countdown.textContent=Math.ceil(remaining/1000);
+    trackingTimer=setTimeout(update,100);
+  }
+  update();
+}
+function guideCapture(run) {
+  if (run !== generation || !stream || busy) return;
+  if (fallback) { manualCountdown(run); return; }
+  try {
+    if (camera.readyState >= 2 && camera.currentTime !== lastVideoTime) {
+      lastVideoTime=camera.currentTime;
+      const now=performance.now();
+      if (now-lastTrackedAt>750) { anchor=null; stableSince=0; }
+      lastTrackedAt=now;
+      const region=faceGuideRegion(camera.videoWidth,camera.videoHeight,camera.getBoundingClientRect(),faceGuide.getBoundingClientRect());
+      const result=assessFace(tracker.model.detectForVideo(camera,now).faceLandmarks,region,camera.videoWidth,camera.videoHeight);
+      if (!result.points) { resetGuidance(); status.textContent=result.message; }
+      else {
+        drawFaceMesh(mesh,camera,result.points,tracker.edges);
+        if (!stablePosition(anchor,result.position)) { anchor=result.position; stableSince=now; }
+        const elapsed=now-stableSince;
+        faceGuide.classList.toggle('tracking-ready',elapsed>=1000);
+        if(elapsed<1000){countdown.hidden=true;status.textContent='Hold your face steady.';}
+        else { countdown.hidden=false; countdown.textContent=Math.max(1,Math.ceil((4000-elapsed)/1000)); status.textContent='Hold still — capturing shortly.'; }
+        if(elapsed>=4000){ready=true; countdown.hidden=true; tick(); return;}
+      }
+    }
+  } catch { resetGuidance(); fallback=true; status.textContent='Live tracking unavailable. Preparing manual capture…'; manualCountdown(run); return; }
+  trackingTimer=setTimeout(()=>guideCapture(run),125);
+}
+let stream, busy = false, generation = 0, attempts = 0;
 function stop() {
   generation++;
-  clearTimeout(timer);
+  starting=false;
+  resetGuidance();
   stream?.getTracks().forEach(track => track.stop());
   stream = null;
   camera.srcObject = null;
   capture.disabled = true;
   pause.disabled = true;
   start.disabled = !enroll && !main.dataset.session;
-}
-function schedule(delay = 700) {
-  clearTimeout(timer);
-  if (stream) timer = setTimeout(tick, delay);
 }
 function showProgress() {
   if (progress) { progress.value = images.length; progress.textContent = `${images.length}/3`; }
@@ -46,11 +87,16 @@ start.addEventListener('click', async () => {
     camera.srcObject = stream;
     await camera.play();
     if (run !== generation) return;
-    capture.disabled = false;
     pause.disabled = false;
-    status.textContent = 'Keep your entire face inside the oval and hold still. Capture starts automatically.';
-    schedule();
-  } catch { stop(); status.textContent = 'Camera unavailable. Use localhost or HTTPS and allow permission.'; } finally { starting = false; }
+    status.textContent = 'Loading live facial tracking…';
+    fallback = false; lastVideoTime = -1;
+    let timeout;
+    try { const loaded = await Promise.race([loadFaceTracker(),new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('Tracking load timeout')),12000);})]); if (run !== generation) return; tracker=loaded; }
+    catch { if (run !== generation) return; fallback=true; }
+    finally { clearTimeout(timeout); }
+    if (run !== generation || !stream) return;
+    guideCapture(run);
+  } catch { if (run !== generation) return; stop(); status.textContent = 'Camera unavailable. Use localhost or HTTPS and allow permission.'; } finally { if (run === generation) starting = false; }
 });
 async function records() {
   const list = document.querySelector('#records');
@@ -74,9 +120,8 @@ async function send(path, form) {
   return result;
 }
 async function tick() {
-  if (!stream) return;
-  if (busy) { schedule(); return; }
-  clearTimeout(timer);
+  if (!stream || !ready || busy) return;
+  resetGuidance();
   busy = true;
   capture.disabled = true;
   const run = generation;
@@ -122,9 +167,8 @@ async function tick() {
   } finally {
     busy = false;
     if (stream) {
-      capture.disabled = false;
       if (attempts >= 8) { stop(); status.textContent += ' Capture paused. Enable camera to continue.'; }
-      else schedule(delay);
+      else { const nextRun=generation; trackingTimer=setTimeout(()=>guideCapture(nextRun),delay); }
     }
   }
 }

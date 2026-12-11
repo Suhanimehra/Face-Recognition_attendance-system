@@ -1,0 +1,12 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const fs=require('node:fs');
+const ctx=vm.createContext({});
+vm.runInContext(fs.readFileSync('static/face-tracking.js','utf8'),ctx);
+const region={x:20,y:10,width:60,height:80};
+const face=[{x:.35,y:.3},{x:.65,y:.3},{x:.35,y:.7},{x:.65,y:.7}];
+const assess=faces=>ctx.assessFace(faces,region,100,100);
+test('accept centered face and ignore fully outside face',()=>{assert.ok(assess([face,[{x:.01,y:.01}]]).position);});
+test('reject zero, multiple and partially outside faces',()=>{assert.ok(!assess([]).points);assert.ok(!assess([face,face]).points);assert.ok(!assess([[...face,{x:0,y:0}]]).points);});
+test('reject distant face and detect motion',()=>{assert.ok(!assess([[{x:.49,y:.49},{x:.51,y:.51}]]).points);assert.ok(ctx.stablePosition([.5,.5,.4,.5],[.51,.5,.4,.5]));assert.ok(!ctx.stablePosition([.5,.5,.4,.5],[.6,.5,.4,.5]));});
