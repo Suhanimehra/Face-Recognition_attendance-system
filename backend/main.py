@@ -308,9 +308,6 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
             status=effective_status(member,record,row,timestamp)
             if status!='pending': result.append({'Name':user.name,'Time':record.marked_at if record else '', 'Session':row.title,'Status':status,'session_id':row.id})
         return result
-    @app.post('/delete_enrollment', dependencies=[Depends(csrf)])
-    def delete_enrollment(user=Depends(student),session=Depends(db)):
-        user.model=None; session.commit(); return redirect('/capture')
     @app.get('/admin')
     def admin_page(request: Request,user=Depends(admin),session=Depends(db), sessions_only:bool=False):
         sessions = session.scalars(select(AttendanceSession).order_by(AttendanceSession.id.desc())).all()
@@ -507,11 +504,6 @@ def create_app(database_url=None, secret=None, *, init_schema=False, secure=None
     # Optional API clients use bearer authentication.
     app.add_api_route('/api/v1/student/enrollment', save_image, methods=['POST'], dependencies=[Depends(api_bearer)])
     app.add_api_route('/api/v1/student/attendance', mark_attendance, methods=['POST'], dependencies=[Depends(api_bearer)])
-    @app.delete('/api/v1/student/enrollment', dependencies=[Depends(api_bearer)])
-    def api_delete_enrollment(user=Depends(student), session=Depends(db)):
-        user.model = None
-        session.commit()
-        return {'ok': True}
     def session_info(row):
         return {'id': row.id, 'title': row.title, 'opened_at': row.opened_at, 'closed_at': row.closed_at,'subject_id':row.subject_id,'ends_at':row.ends_at,'late_at':row.late_at}
     @app.get('/api/v1/admin/sessions', dependencies=[Depends(api_bearer)])
